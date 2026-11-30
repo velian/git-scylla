@@ -34,6 +34,7 @@ fetch: FetchHealth, probed_at: number, outcome: ProbeOutcome,
  */
 from_cache: boolean, 
 /**
- * A watcher is covering this repository.
+ * A watcher's index holds this repository, so a change in it would
+ * re-probe it.
  */
 watched?: boolean, };

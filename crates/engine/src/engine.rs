@@ -52,7 +52,7 @@ pub enum Cmd {
     CancelBatch { id: BatchId },
     RefreshRepo { id: RepoId },
     Invalidate { what: git_scylla_watch::Invalidation },
-    SetWatched { covered: bool },
+    SetWatched { covered: HashSet<RepoId> },
     SetFetchInterval { interval: Duration },
     Snapshot { reply: oneshot::Sender<Vec<RepoSnapshot>> },
     Network { reply: oneshot::Sender<Network> },
@@ -200,8 +200,11 @@ impl EngineHandle {
         self.send(Cmd::RefreshRepo { id }).await
     }
 
-    pub async fn set_watched(&self, covered: bool) -> Result<(), Gone> {
-        self.send(Cmd::SetWatched { covered }).await
+    /// The repositories a watcher can attribute a change to, replacing any
+    /// earlier list. Only these are trusted to be current however old their
+    /// snapshot is; an empty list means no watcher is running.
+    pub async fn set_watched(&self, covered: Vec<RepoId>) -> Result<(), Gone> {
+        self.send(Cmd::SetWatched { covered: covered.into_iter().collect() }).await
     }
 
     pub async fn set_fetch_interval(&self, interval: Duration) -> Result<(), Gone> {
@@ -364,7 +367,10 @@ struct Actor {
     held: HashMap<JobId, Permits>,
     traffic: ProbeTraffic,
 
-    watched: bool,
+    /// What the watcher's index holds, as last reported. Per repository,
+    /// because one the index has not caught up with is not watched, whatever
+    /// is covering the directory it sits in.
+    watched: HashSet<RepoId>,
 
     scan_settled: bool,
     background_done: VecDeque<JobId>,
@@ -404,7 +410,7 @@ impl Actor {
             sched,
             held: HashMap::new(),
             traffic: ProbeTraffic::new(PROBE_INTERVAL),
-            watched: false,
+            watched: HashSet::new(),
             scan_settled: false,
             background_done: VecDeque::new(),
             network: Reachability::default(),
@@ -539,9 +545,9 @@ impl Actor {
                 let moved: Vec<RepoSnapshot> = self
                     .snapshots
                     .values_mut()
-                    .filter(|s| s.watched != covered)
+                    .filter(|s| s.watched != self.watched.contains(&s.id))
                     .map(|s| {
-                        s.watched = covered;
+                        s.watched = !s.watched;
                         s.clone()
                     })
                     .collect();
@@ -1106,7 +1112,7 @@ impl Actor {
                     .collect();
                 self.from_cache.remove(&snap.id);
                 snap.fetch = carried_health(self.snapshots.get(&snap.id), snap.fetch);
-                snap.watched = self.watched;
+                snap.watched = self.watched.contains(&snap.id);
                 self.snapshots.insert(snap.id.clone(), snap.clone());
                 self.cache_dirty = true;
                 self.emit(Event::ReposUpserted(vec![snap]));

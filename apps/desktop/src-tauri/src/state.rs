@@ -6,7 +6,11 @@ use git_scylla_watch::Watcher;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Where the watcher lives. Shared, so a background task can refill its index.
-pub type WatcherSlot = Arc<Mutex<Option<Watcher>>>;
+///
+/// A `tokio` mutex, unlike `config`: refilling the index holds it across
+/// asking the engine, so that what the index holds and what the engine is
+/// told is watched are always the same list.
+pub type WatcherSlot = Arc<tokio::sync::Mutex<Option<Watcher>>>;
 
 /// Managed state: a handle to the one engine, and the persisted configuration.
 pub struct App {
@@ -30,7 +34,7 @@ impl App {
         Self {
             engine: engine.handle(),
             config: Mutex::new(config),
-            watcher: Arc::new(Mutex::new(None)),
+            watcher: Arc::new(tokio::sync::Mutex::new(None)),
             _engine: engine,
         }
     }

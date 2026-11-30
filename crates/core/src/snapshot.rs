@@ -31,7 +31,8 @@ pub struct RepoSnapshot {
     /// Restored from a previous run's cache and not yet re-read.
     #[serde(default)]
     pub from_cache: bool,
-    /// A watcher is covering this repository.
+    /// A watcher's index holds this repository, so a change in it would
+    /// re-probe it.
     #[serde(default, skip_serializing)]
     pub watched: bool,
 }

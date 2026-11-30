@@ -103,7 +103,9 @@ Two nested `Option`s carry distinctions the rest of the tool relies on:
 Trust is a first-class field. `is_trustworthy()` reports whether the probe
 succeeded; `is_stale(now, max_age)` folds in age, cache origin, and watcher
 coverage. A snapshot restored from cache is stale by construction — it carries
-the previous run's `probed_at`. A watched repository is never stale.
+the previous run's `probed_at`. A watched repository is never stale; watched
+means a watcher's index holds that repository, not merely that a watcher is
+running.
 
 Two derived values live here rather than in a surface, so the CLI and the
 desktop grid cannot disagree:

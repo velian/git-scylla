@@ -250,8 +250,8 @@ async fn a_repository_that_went_away_leaves_the_grid() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invalidation_for_a_repository_the_engine_never_had_is_ignored() {
-    // The watcher's index is rebuilt when a scan settles, so it can briefly
-    // name a repository this actor has already dropped. That must not panic and
+    // The watcher's index is rebuilt after the working set changes, so it can
+    // briefly name a repository this actor has already dropped. That must not panic and
     // must not resurrect a row.
     let tmp = tempfile::tempdir().unwrap();
     let repos = clones(tmp.path(), 1);
@@ -407,12 +407,58 @@ async fn watcher_coverage_is_what_keeps_a_quiet_repository_current() {
     );
 
     // Covered: the same row, the same age, and now current.
-    h.set_watched(true).await.unwrap();
+    let covered = h.snapshot().await.unwrap().into_iter().map(|s| s.id).collect();
+    h.set_watched(covered).await.unwrap();
     settle(&h).await;
     let plan = h
         .plan(Action::Pull { mode: git_scylla_core::PullMode::FfOnly }, Selection::All)
         .await
         .unwrap();
     assert_eq!(plan.eligible.len(), 1, "{:?}", plan.skipped);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coverage_is_per_repository_and_a_newcomer_is_not_covered() {
+    // A repository discovered after the watcher's index was filled is one the
+    // watcher cannot attribute a change to. Trusting its snapshot as current
+    // would judge plans on a row nobody is keeping current.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 1);
+    let engine = Engine::start(Config {
+        policy: git_scylla_engine::Policy {
+            max_snapshot_age: Duration::from_millis(1),
+            ..Default::default()
+        },
+        ..config()
+    });
+    let h = engine.handle();
+    let scanned = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    h.set_watched(vec![scanned[0].id.clone()]).await.unwrap();
+
+    let origin = tmp.path().canonicalize().unwrap().join("origin.git");
+    git(&repos, &["clone", origin.to_str().unwrap(), "fresh"]);
+    h.invalidate(Invalidation::Discover(repos.join("fresh"))).await.unwrap();
+    settle(&h).await;
+
+    let after = h.snapshot().await.unwrap();
+    let fresh = after.iter().find(|s| s.id.name() == "fresh").expect("fresh was discovered");
+    assert!(!fresh.watched, "nothing has told the engine the watcher covers it");
+
+    let plan = h
+        .plan(Action::Pull { mode: git_scylla_core::PullMode::FfOnly }, Selection::All)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.eligible.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        vec![scanned[0].id.clone()],
+        "{:?}",
+        plan.skipped
+    );
+    assert_eq!(plan.skipped, vec![(fresh.id.clone(), git_scylla_core::SkipReason::SnapshotStale)]);
+
+    // Covered once it is: the same list the index holds.
+    h.set_watched(after.iter().map(|s| s.id.clone()).collect()).await.unwrap();
+    assert!(h.snapshot().await.unwrap().iter().all(|s| s.watched));
     engine.shutdown().await;
 }

@@ -15,7 +15,7 @@ use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub async fn start_scan(app: State<'_, App>, roots: Vec<PathBuf>, nested: bool) -> Result<ScanId> {
-    watch::restart(&app, &roots);
+    watch::restart(&app, &roots).await;
     Ok(app.engine.start_scan(roots, nested).await?)
 }
 

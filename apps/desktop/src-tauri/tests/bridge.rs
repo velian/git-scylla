@@ -60,7 +60,11 @@ fn app_with(
         .build(tauri::generate_context!())
         .expect("mock app");
     let engine = tauri::async_runtime::block_on(async { Engine::start(Config::default()) });
-    app.manage(App::new(engine, config));
+    let state = App::new(engine, config);
+    // Wired the way `run()` wires it, so the watcher's index is kept current.
+    let (handle, watcher) = (state.engine.clone(), std::sync::Arc::clone(&state.watcher));
+    app.manage(state);
+    git_scylla_desktop_lib::watch::follow_working_set(handle, watcher);
     tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap()
 }
 
@@ -603,4 +607,71 @@ fn a_job_event_says_which_batch_and_who_asked() {
     assert!(states.contains(&"Queued".to_string()), "{states:?}");
     assert!(states.contains(&"Skipped".to_string()), "{states:?}");
     assert!(states.contains(&"Ok".to_string()), "{states:?}");
+}
+
+/// The row for the repository at `root/name`, as the grid would get it.
+fn row(window: &WebviewWindow<tauri::test::MockRuntime>, root: &Path, name: &str) -> Option<Value> {
+    let path = root.join(name);
+    call(window, "get_snapshot", json!({}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| Path::new(s["path"].as_str().unwrap()) == path)
+        .cloned()
+}
+
+/// Whether the engine trusts the repository at `root/name` to be watched.
+/// Not on the wire, so asked of the engine directly.
+fn watched(
+    window: &WebviewWindow<tauri::test::MockRuntime>,
+    root: &Path,
+    name: &str,
+) -> Option<()> {
+    let engine = window.state::<App>().engine.clone();
+    let snaps = tauri::async_runtime::block_on(engine.snapshot()).unwrap();
+    snaps.iter().any(|s| s.path == root.join(name) && s.watched).then_some(())
+}
+
+#[test]
+fn a_repository_found_by_the_scan_is_re_probed_when_edited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 1);
+    let window = app();
+    call(&window, "start_scan", json!({ "roots": [root], "nested": false })).unwrap();
+    eventually("the scanned repository to be watched", || watched(&window, &root, "r0"));
+
+    std::fs::write(root.join("r0/new.txt"), "x\n").unwrap();
+    eventually("an edit in it to re-probe it", || {
+        let r0 = row(&window, &root, "r0")?;
+        (r0["work"]["untracked"] == 1).then_some(())
+    });
+}
+
+#[test]
+fn a_repository_created_after_the_scan_is_watched_like_the_rest() {
+    // The watcher's index used to be rebuilt only when a scan settled, so a
+    // repository discovered later was probed once and then never again: an
+    // edit in it belonged to no repository.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 1);
+    let window = app();
+    let mut events = window.state::<App>().engine.subscribe();
+    call(&window, "start_scan", json!({ "roots": [root], "nested": false })).unwrap();
+    eventually("the scan to settle", || match events.try_recv() {
+        Ok(git_scylla_engine::Event::ScanDone { .. }) => Some(()),
+        _ => None,
+    });
+
+    // No remote, deliberately: a background fetch re-probes a repository on
+    // its own schedule, and would hide whether the watcher did.
+    git(&root, &["init", "-b", "main", "fresh"]);
+    eventually("the new repository to be discovered", || row(&window, &root, "fresh"));
+    eventually("the new repository to be watched", || watched(&window, &root, "fresh"));
+
+    std::fs::write(root.join("fresh/new.txt"), "x\n").unwrap();
+    eventually("an edit in it to re-probe it", || {
+        let fresh = row(&window, &root, "fresh")?;
+        (fresh["work"]["untracked"] == 1).then_some(())
+    });
 }

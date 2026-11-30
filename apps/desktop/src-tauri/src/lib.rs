@@ -81,7 +81,7 @@ pub fn run() {
             let state = App::new(engine, config);
             let (handle, watcher) = (state.engine.clone(), std::sync::Arc::clone(&state.watcher));
             app.manage(state);
-            watch::follow_scans(handle, watcher);
+            watch::follow_working_set(handle, watcher);
             Ok(())
         })
         .on_menu_event(menu::dispatch)

@@ -97,7 +97,7 @@ flowchart LR
     subgraph App
         engine["engine: EngineHandle"]
         config["config: Mutex&lt;Config&gt;"]
-        watcher["watcher: Arc&lt;Mutex&lt;Option&lt;Watcher&gt;&gt;&gt;"]
+        watcher["watcher: Arc&lt;tokio Mutex&lt;Option&lt;Watcher&gt;&gt;&gt;"]
         held["_engine: Engine"]
     end
     held -.->|"owns the actor,\ndropped on shutdown"| engine
@@ -107,7 +107,10 @@ flowchart LR
 `std::sync::Mutex`: nothing is held across an `.await`, so a blocking mutex is
 enough. `watcher` starts `None` — there is nothing to watch before the first
 scan — and is replaced wholesale on every `start_scan`, since `notify` has no
-cheap way to change what it watches in place.
+cheap way to change what it watches in place. It is a `tokio` mutex, the one
+lock here held across an `.await`: refilling the watcher's index holds it while
+asking the engine, so the index and what the engine is told is watched are
+always the same list.
 
 ## Events
 
@@ -138,8 +141,8 @@ line the CLI prints.
 ## The filesystem watcher
 
 `watch.rs` owns two joins the engine and the watcher crate cannot make for
-each other: telling the watcher which roots to watch, and telling the engine
-whether a watcher currently covers them.
+each other: telling the watcher which repositories to attribute changes to,
+and telling the engine which repositories a watcher can attribute changes to.
 
 ```mermaid
 sequenceDiagram
@@ -150,19 +153,32 @@ sequenceDiagram
 
     Cmd->>Watch: restart(app, roots)
     Watch->>Watcher: Watcher::start(roots, tx, DEBOUNCE)
-    Watch->>Engine: set_watched(true)
+    Watch->>Engine: watched()
+    Watch->>Watcher: reindex(repositories)
+    Watch->>Engine: set_watched(the same repositories)
     loop invalidations
         Watcher-->>Watch: Invalidation (via channel)
         Watch->>Engine: invalidate(what)
     end
 ```
 
-`follow_scans` runs for the life of the application, independent of any one
-watcher: whenever a scan settles or a repository is removed, it re-reads the
-engine's working set and rebuilds the watcher's index. A watcher that fails to
-start is logged, not surfaced — the grid still works, driven by `Refresh`
-instead of filesystem events — and the engine is told coverage is off, so it
-falls back to judging snapshot age instead of trusting the watcher.
+`follow_working_set` runs for the life of the application, independent of
+any one watcher. Whenever a repository is removed, or a snapshot arrives that
+is not watched, it re-reads the engine's working set, rebuilds the watcher's
+index from it, and tells the engine that exactly those repositories are
+watched. An unwatched snapshot is a repository the index has not heard of —
+one a scan has just found, or one discovered after the scan because it was
+cloned into a root — so it is the signal however the engine learned of it.
+Events already queued are folded into the same rebuild, so a scan's burst of
+probes costs a handful of them rather than one each.
+
+Coverage is per repository. Until the index holds a repository, the engine
+judges its snapshot by age like any other; trusting it as current would mean
+trusting a watcher that drops every change made in it.
+
+A watcher that fails to start is logged, not surfaced — the grid still works,
+driven by `Refresh` instead of filesystem events — and the engine is told no
+repository is watched, so it falls back to judging snapshot age.
 
 ## Config and persistence
 

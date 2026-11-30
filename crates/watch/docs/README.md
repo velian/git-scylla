@@ -45,8 +45,8 @@ a repository; it cannot answer whether an ancestor is.
 Repositories nest — a submodule, a linked worktree, a checkout under a vendor
 directory. The longest matching prefix wins.
 
-The index is rebuilt from scratch on every scan (`Index::new`), never mutated
-in place.
+The index is rebuilt from scratch whenever the working set changes
+(`Index::new`), never mutated in place.
 
 ### `classify::verdict`
 
@@ -133,7 +133,10 @@ sequenceDiagram
 ```
 
 The watcher's index starts empty. Every event is unattributable until the
-engine calls `reindex` after its first scan settles.
+application calls `reindex` with the engine's working set — which it does
+again whenever a repository is added or removed, however the engine learned of
+it. A repository missing from the index is not watched: an edit in it belongs
+to no repository and is dropped.
 
 `IndexHandle` refills the index without requiring the caller to hold a lock
 across an await point.
