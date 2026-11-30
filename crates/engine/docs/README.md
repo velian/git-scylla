@@ -225,6 +225,13 @@ checkout back to `branch_before`, or a reset to `head_before`), skips a job
 whose repair is undefined or whose HEAD has moved since, then runs the same
 `evaluate` gate.
 
+An undo plan has no template of its own; it borrows the first eligible row's
+repair. When no row is eligible — a fetch batch, a batch that is itself an
+undo, a batch the engine never had — there is nothing to borrow, and
+`Plan::action` is `None` rather than a reset to some placeholder commit. Its
+headline reads `Undo in N repos` and names no reset, and starting it records
+no jobs: a skip needs an action to be a skip of.
+
 Those checks are only as good as the snapshot they read, and the one the
 engine holds can predate a commit made outside it — without a watcher, nothing
 says the repository changed. So asking for an undo plan re-probes every

@@ -12,7 +12,14 @@ import type { RepoKind } from "./RepoKind";
 import type { Upstream } from "./Upstream";
 import type { WorkTree } from "./WorkTree";
 
-export type RepoRow = { badge: Badge, badge_label: string, stale: boolean, badge_rank: number, status: string, fetch_cell: FetchCell, id: RepoId, path: string, kind: RepoKind, head: Head, 
+export type RepoRow = { badge: Badge, badge_label: string, stale: boolean, badge_rank: number, status: string, fetch_cell: FetchCell, id: RepoId, path: string, kind: RepoKind, 
+/**
+ * What `HEAD` names.
+ *
+ * `None` when the probe failed: nothing was read, so there is no head
+ * to report — not a detached one, not any other.
+ */
+head: Head | null, 
 /**
  * The commit `HEAD` resolves to.
  *

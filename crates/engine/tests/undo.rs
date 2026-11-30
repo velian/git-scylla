@@ -400,7 +400,10 @@ async fn a_fetch_batch_offers_nothing_to_undo() {
         "{:?}",
         reasons(&plan)
     );
-    assert!(plan.view().confirm_label.is_none());
+    assert_eq!(plan.action, None, "nothing to undo, yet the plan names an action");
+    let view = plan.view();
+    assert!(view.confirm_label.is_none());
+    assert!(!view.headline.to_lowercase().contains("reset"), "{}", view.headline);
     engine.shutdown().await;
 }
 
@@ -449,7 +452,7 @@ async fn a_job_that_failed_has_nothing_to_repair() {
 
     let action = Action::Checkout { rev: "no-such-branch".into(), create: false };
     let plan = Plan {
-        action: action.clone(),
+        action: Some(action.clone()),
         eligible: vec![(snaps[0].id.clone(), action)],
         skipped: vec![],
         considered: 1,

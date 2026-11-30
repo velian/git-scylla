@@ -19,7 +19,7 @@ impl Probe for Instant0 {
                 id: req.found.id.clone(),
                 path: req.found.path.clone(),
                 kind: RepoKind::Normal,
-                head: Head::Branch("main".into()),
+                head: Some(Head::Branch("main".into())),
                 head_oid: None,
                 upstream: None,
                 remotes: vec![],

@@ -142,9 +142,11 @@ fn worktree_blockers(snap: &RepoSnapshot) -> Option<SkipReason> {
 
 fn branch_blockers(snap: &RepoSnapshot) -> Option<SkipReason> {
     match snap.head {
-        Head::Branch(_) => None,
-        Head::Detached(_) => Some(SkipReason::DetachedHead),
-        Head::Unborn(_) => Some(SkipReason::UnbornBranch),
+        Some(Head::Branch(_)) => None,
+        Some(Head::Detached(_)) => Some(SkipReason::DetachedHead),
+        Some(Head::Unborn(_)) => Some(SkipReason::UnbornBranch),
+        // A failed probe read no head; the staleness check refuses it first.
+        None => Some(SkipReason::SnapshotStale),
     }
 }
 
@@ -233,7 +235,7 @@ fn checkout(snap: &RepoSnapshot, create: bool) -> Eligibility {
     if let Some(skip) = worktree_blockers(snap) {
         return Eligibility::Skip(skip);
     }
-    if !create && matches!(snap.head, Head::Unborn(_)) {
+    if !create && matches!(snap.head, Some(Head::Unborn(_))) {
         return Eligibility::Skip(SkipReason::UnbornBranch);
     }
     if !snap.is_clean() {
@@ -258,7 +260,7 @@ fn stash(snap: &RepoSnapshot, include_untracked: bool) -> Eligibility {
     if let Some(skip) = worktree_blockers(snap) {
         return Eligibility::Skip(skip);
     }
-    if matches!(snap.head, Head::Unborn(_)) {
+    if matches!(snap.head, Some(Head::Unborn(_))) {
         // `git stash` needs a commit to record against.
         return Eligibility::Skip(SkipReason::UnbornBranch);
     }
@@ -287,7 +289,7 @@ fn dev_tag(snap: &RepoSnapshot, push: bool) -> Eligibility {
     if let Some(skip) = worktree_blockers(snap) {
         return Eligibility::Skip(skip);
     }
-    if matches!(snap.head, Head::Unborn(_)) {
+    if matches!(snap.head, Some(Head::Unborn(_))) {
         // Nothing to tag. `git tag` on an unborn branch fails.
         return Eligibility::Skip(SkipReason::UnbornBranch);
     }
@@ -330,7 +332,7 @@ fn checkout_default(
     if let Some(skip) = worktree_blockers(snap) {
         return Eligibility::Skip(skip);
     }
-    if matches!(snap.head, Head::Unborn(_)) {
+    if matches!(snap.head, Some(Head::Unborn(_))) {
         return Eligibility::Skip(SkipReason::UnbornBranch);
     }
     if only_if_upstream_gone {
@@ -346,7 +348,7 @@ fn checkout_default(
     if !snap.is_clean() {
         return Eligibility::Skip(SkipReason::DirtyWorktree);
     }
-    if branch.is_some_and(|b| matches!(&snap.head, Head::Branch(on) if on == b)) {
+    if branch.is_some_and(|b| matches!(&snap.head, Some(Head::Branch(on)) if on == b)) {
         return Eligibility::Skip(SkipReason::UpToDate);
     }
     Eligibility::Eligible
@@ -356,7 +358,7 @@ fn branch(snap: &RepoSnapshot) -> Eligibility {
     if let Some(skip) = worktree_blockers(snap) {
         return Eligibility::Skip(skip);
     }
-    if matches!(snap.head, Head::Unborn(_)) {
+    if matches!(snap.head, Some(Head::Unborn(_))) {
         return Eligibility::Skip(SkipReason::UnbornBranch);
     }
     Eligibility::Eligible
@@ -832,12 +834,12 @@ mod tests {
             }),
             ("detached", {
                 let mut s = snap();
-                s.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+                s.head = Some(Head::Detached(Oid::parse("deadbeef").unwrap()));
                 s
             }),
             ("unborn", {
                 let mut s = snap();
-                s.head = Head::Unborn("main".into());
+                s.head = Some(Head::Unborn("main".into()));
                 s.upstream = None;
                 s
             }),
@@ -935,7 +937,7 @@ mod tests {
     fn an_operation_in_progress_outranks_the_detached_head_it_causes() {
         let mut s = sync(0, 3);
         s.op = Some(InProgress::Rebase);
-        s.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+        s.head = Some(Head::Detached(Oid::parse("deadbeef").unwrap()));
         assert_eq!(skip(&FF, &s), Some(SkipReason::OperationInProgress(InProgress::Rebase)));
     }
 
@@ -1015,7 +1017,7 @@ mod tests {
     #[test]
     fn checkout_dash_b_works_on_an_unborn_branch_but_plain_checkout_does_not() {
         let mut s = snap();
-        s.head = Head::Unborn("main".into());
+        s.head = Some(Head::Unborn("main".into()));
         s.upstream = None;
         assert_eq!(
             skip(&Action::Checkout { rev: "x".into(), create: false }, &s),
@@ -1055,7 +1057,7 @@ mod tests {
     fn commit_is_fine_on_an_unborn_branch() {
         let all = Action::Commit { message: "m".into(), stage_all: true, no_verify: false };
         let mut s = snap();
-        s.head = Head::Unborn("main".into());
+        s.head = Some(Head::Unborn("main".into()));
         s.upstream = None;
         s.work.untracked = 1;
         assert!(ev(&all, &s).is_eligible());
@@ -1174,12 +1176,12 @@ mod tests {
             },
             {
                 let mut s = snap();
-                s.head = Head::Unborn("main".into());
+                s.head = Some(Head::Unborn("main".into()));
                 s
             },
             {
                 let mut s = snap();
-                s.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+                s.head = Some(Head::Detached(Oid::parse("deadbeef").unwrap()));
                 s
             },
             {

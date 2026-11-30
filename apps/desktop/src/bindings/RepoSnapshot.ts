@@ -13,7 +13,14 @@ import type { WorkTree } from "./WorkTree";
 /**
  * Everything the tool knows about one repository at one instant.
  */
-export type RepoSnapshot = { id: RepoId, path: string, kind: RepoKind, head: Head, 
+export type RepoSnapshot = { id: RepoId, path: string, kind: RepoKind, 
+/**
+ * What `HEAD` names.
+ *
+ * `None` when the probe failed: nothing was read, so there is no head
+ * to report — not a detached one, not any other.
+ */
+head: Head | null, 
 /**
  * The commit `HEAD` resolves to.
  *

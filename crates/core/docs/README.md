@@ -86,7 +86,7 @@ ahead and seven behind at once.
 graph TD
     RS["RepoSnapshot"]
     RS --> id["id: RepoId<br/>path, kind"]
-    RS --> head["head: Head<br/>Branch · Detached · Unborn"]
+    RS --> head["head: Option&lt;Head&gt;<br/>Branch · Detached · Unborn"]
     RS --> up["upstream: Option&lt;Upstream&gt;<br/>sync: Option&lt;AheadBehind&gt;"]
     RS --> work["work: WorkTree<br/>staged, modified, untracked, conflicted"]
     RS --> op["op: Option&lt;InProgress&gt;<br/>merge · rebase · cherry-pick · revert · bisect"]
@@ -94,8 +94,10 @@ graph TD
     RS --> trust["probed_at, outcome<br/>from_cache, watched"]
 ```
 
-Two nested `Option`s carry distinctions the rest of the tool relies on:
+Three `Option`s carry distinctions the rest of the tool relies on:
 
+- `head: None` means the probe failed and read nothing. It is not a detached
+  `HEAD`; `RepoSnapshot::failed` is the only constructor that leaves it out.
 - `upstream: None` means no upstream is configured.
 - `upstream: Some(u)` with `u.sync == None` means an upstream is configured and
   its remote-tracking ref is gone. This is not `ahead: 0, behind: 0`.

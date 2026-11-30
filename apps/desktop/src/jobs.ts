@@ -19,7 +19,10 @@ export type BatchView = {
   origin: JobOrigin;
   /** The plan headline the user confirmed. `null` until named. */
   label: string | null;
-  /** The template, so a failed row can be retried through a fresh plan. */
+  /**
+   * The template, so a failed row can be retried through a fresh plan. `null`
+   * until named, and for an undo with nothing to undo, which has none.
+   */
   action: Action | null;
   /** When the drawer first saw it. Client-side; drives a ticking "elapsed" while the batch runs. */
   firstSeen: number;
@@ -100,7 +103,7 @@ export function name(
   state: Drawer,
   id: BatchId,
   label: string,
-  action: Action,
+  action: Action | null,
   now: number,
 ): Drawer {
   const at = state.batches.findIndex((b) => b.id === id);

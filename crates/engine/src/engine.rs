@@ -820,19 +820,23 @@ impl Actor {
         let cancel = self.stopping.child_token();
         let mut job_ids = Vec::new();
 
-        for (repo, why) in &plan.skipped {
-            let job_id = self.alloc_job();
-            let job = Job::skipped(
-                job_id,
-                Some(id),
-                origin,
-                repo.clone(),
-                plan.action.clone(),
-                why.clone(),
-            );
-            self.announce(&job);
-            self.jobs.insert(job_id, job);
-            job_ids.push(job_id);
+        // A plan with no template is an undo with nothing to undo. Its skips
+        // have no action to be recorded against, and the sheet showed them.
+        if let Some(template) = &plan.action {
+            for (repo, why) in &plan.skipped {
+                let job_id = self.alloc_job();
+                let job = Job::skipped(
+                    job_id,
+                    Some(id),
+                    origin,
+                    repo.clone(),
+                    template.clone(),
+                    why.clone(),
+                );
+                self.announce(&job);
+                self.jobs.insert(job_id, job);
+                job_ids.push(job_id);
+            }
         }
 
         let mut outstanding = 0;
@@ -1590,7 +1594,7 @@ mod tests {
     /// starts, after one event per row, with no repository on disk.
     fn skipping(n: usize) -> Plan {
         Plan {
-            action: Action::Fetch { prune: false, tags: false },
+            action: Some(Action::Fetch { prune: false, tags: false }),
             eligible: Vec::new(),
             skipped: (0..n)
                 .map(|i| (RepoId::from_canonical(format!("/nowhere/r{i}")), SkipReason::NoRemote))

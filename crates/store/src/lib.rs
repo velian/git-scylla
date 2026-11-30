@@ -134,6 +134,44 @@ mod tests {
         });
     }
 
+    /// A version 1 cache, as the release before 2 wrote it: one repository
+    /// whose probe timed out, recorded with the seven-zero placeholder that
+    /// stood for "no head" and reads as a detached one.
+    fn version_1_cache() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "written_at": 1_700_000_000_000_i64,
+            "roots": ["/work"],
+            "repos": [{
+                "id": "/work/api",
+                "path": "/work/api",
+                "kind": { "type": "Normal" },
+                "head": { "type": "Detached", "value": "0000000" },
+                "head_oid": null,
+                "upstream": null,
+                "remotes": [],
+                "work": { "staged": 0, "modified": 0, "untracked": 0, "conflicted": 0 },
+                "op": null,
+                "stashes": 0,
+                "fetch": { "last_attempt": null, "last_success": null, "schedule": { "type": "Disabled" } },
+                "probed_at": 1_700_000_000_000_i64,
+                "outcome": { "type": "Timeout" },
+                "from_cache": false
+            }]
+        })
+    }
+
+    #[test]
+    fn a_cache_that_recorded_a_placeholder_head_is_discarded() {
+        with_state_dir(|d| {
+            let old = version_1_cache();
+            // Well-formed, so it is the version that discards it, not a parse failure.
+            assert!(serde_json::from_value::<Cache>(old.clone()).is_ok());
+            std::fs::write(d.join("cache.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+            assert!(Cache::load_for(&[PathBuf::from("/work")]).is_none());
+        });
+    }
+
     #[test]
     fn writing_creates_the_directory_and_leaves_no_temporary() {
         with_state_dir(|d| {
@@ -166,7 +204,10 @@ pub struct Cache {
 
 /// Bumped when the shape of `Cache` changes. A mismatch makes `load_for`
 /// discard the cache.
-pub const CACHE_VERSION: u32 = 1;
+///
+/// 2: a snapshot whose probe failed has no head. Version 1 wrote it as the
+/// seven-zero placeholder, which reads back as a detached `HEAD`.
+pub const CACHE_VERSION: u32 = 2;
 
 const CACHE_FILE: &str = "cache.json";
 

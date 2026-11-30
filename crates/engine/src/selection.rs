@@ -58,7 +58,7 @@ mod tests {
 
     fn snap(path: &str, branch: &str) -> RepoSnapshot {
         let mut s = RepoSnapshot::stub(path);
-        s.head = Head::Branch(branch.into());
+        s.head = Some(Head::Branch(branch.into()));
         s
     }
 

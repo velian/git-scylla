@@ -183,7 +183,7 @@ async fn a_storm_of_events_during_a_job_collapses_to_one_reprobe() {
         mutating: true,
     };
     let plan = Plan {
-        action: stall.clone(),
+        action: Some(stall.clone()),
         eligible: snaps.iter().map(|s| (s.id.clone(), stall.clone())).collect(),
         skipped: vec![],
         considered: snaps.len(),
@@ -680,7 +680,7 @@ async fn a_rescan_during_a_job_probes_that_repository_once_the_job_finishes() {
         mutating: true,
     };
     let plan = Plan {
-        action: stall.clone(),
+        action: Some(stall.clone()),
         eligible: vec![(busy.clone(), stall.clone())],
         skipped: vec![],
         considered: 1,

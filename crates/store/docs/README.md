@@ -128,7 +128,9 @@ graph TD
 ```
 
 A version mismatch discards the cache outright; there is no migration
-path. A root-set mismatch discards it too — a cache written for a
+path. Version 2 is the first in which a snapshot whose probe failed has no
+head; version 1 recorded the seven-zero placeholder there, which reads back as
+a detached `HEAD`, so a version 1 cache is discarded rather than trusted. A root-set mismatch discards it too — a cache written for a
 different set of roots holds rows for repositories outside the current
 working set.
 

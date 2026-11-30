@@ -10,7 +10,11 @@ pub struct RepoSnapshot {
     pub id: RepoId,
     pub path: PathBuf,
     pub kind: RepoKind,
-    pub head: Head,
+    /// What `HEAD` names.
+    ///
+    /// `None` when the probe failed: nothing was read, so there is no head
+    /// to report — not a detached one, not any other.
+    pub head: Option<Head>,
     /// The commit `HEAD` resolves to.
     ///
     /// `None` for an unborn branch.
@@ -73,7 +77,7 @@ impl RepoSnapshot {
     }
 
     pub fn branch(&self) -> Option<&str> {
-        match &self.head {
+        match self.head.as_ref()? {
             Head::Branch(b) | Head::Unborn(b) => Some(b),
             Head::Detached(_) => None,
         }
@@ -163,7 +167,7 @@ impl RepoSnapshot {
             id: RepoId::from_canonical(path.clone()),
             path,
             kind: RepoKind::Normal,
-            head: Head::Branch("main".into()),
+            head: Some(Head::Branch("main".into())),
             head_oid: None,
             upstream: None,
             remotes: Vec::new(),
@@ -180,13 +184,14 @@ impl RepoSnapshot {
 
     /// A snapshot for a repository we could not probe.
     ///
-    /// Callers must gate on [`Self::is_trustworthy`] before reading `head`.
+    /// Nothing was read, so `head` is `None` and the counts are zero; callers
+    /// must gate on [`Self::is_trustworthy`] before trusting either.
     pub fn failed(id: RepoId, kind: RepoKind, at: SystemTime, outcome: ProbeOutcome) -> Self {
         Self {
             path: id.path().to_path_buf(),
             id,
             kind,
-            head: Head::Detached(Oid::parse("0000000").expect("static oid")),
+            head: None,
             head_oid: None,
             upstream: None,
             remotes: Vec::new(),
@@ -413,6 +418,17 @@ mod tests {
         let mut s = snap();
         s.op = Some(InProgress::Rebase);
         assert!(s.status_line().contains("[rebase]"));
+    }
+
+    #[test]
+    fn a_failed_probe_leaves_no_head_to_read() {
+        let id = RepoId::from_canonical("/r/a");
+        for outcome in [ProbeOutcome::Timeout, ProbeOutcome::Error("boom".into())] {
+            let s =
+                RepoSnapshot::failed(id.clone(), RepoKind::Normal, SystemTime::UNIX_EPOCH, outcome);
+            assert_eq!(s.head, None, "a failed probe reads as {:?}", s.head);
+            assert_eq!(s.branch(), None);
+        }
     }
 
     #[test]

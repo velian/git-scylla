@@ -11,8 +11,10 @@ export type Batch = { id: BatchId,
 /**
  * The **template** the plan was built from. Each job carries its own
  * resolved action, which may differ per repository.
+ *
+ * `None` for an undo with nothing to undo, whose plan had no template.
  */
-action: Action, origin: JobOrigin, jobs: Array<JobId>, 
+action: Action | null, origin: JobOrigin, jobs: Array<JobId>, 
 /**
  * The batch this one undoes, if it is an undo.
  */

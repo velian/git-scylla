@@ -72,7 +72,7 @@ mod tests {
             id: RepoId::from_canonical(path),
             path: path.into(),
             kind: RepoKind::Normal,
-            head,
+            head: Some(head),
             head_oid: None,
             upstream: None,
             remotes: vec![],

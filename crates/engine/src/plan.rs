@@ -14,7 +14,12 @@ pub type RefAnswers = HashMap<RepoId, Result<RefAnswer, RefError>>;
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Plan {
-    pub action: Action,
+    /// The template every row was resolved from.
+    ///
+    /// `None` only for an undo plan in which nothing can be undone: with no
+    /// row to repair there is no reset to name, and a placeholder would
+    /// present the plan as one. Such a plan has no eligible rows.
+    pub action: Option<Action>,
     pub eligible: Vec<(RepoId, Action)>,
     pub skipped: Vec<(RepoId, SkipReason)>,
     pub considered: usize,
@@ -25,13 +30,18 @@ impl<'de> Deserialize<'de> for Plan {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
-            action: Action,
+            action: Option<Action>,
             eligible: Vec<(RepoId, Action)>,
             skipped: Vec<(RepoId, SkipReason)>,
             considered: usize,
             warning: Option<String>,
         }
         let w = Wire::deserialize(d)?;
+        if w.action.is_none() && !w.eligible.is_empty() {
+            return Err(serde::de::Error::custom(
+                "the plan carries rows to run but no action they were resolved from",
+            ));
+        }
         if let Some((_, action)) = w.eligible.iter().find(|(_, a)| !a.is_resolved()) {
             return Err(serde::de::Error::custom(format!(
                 "the plan carries an unresolved action ({action}); it would run no commands"
@@ -105,7 +115,13 @@ pub fn plan(
 
     let warning = warn_about(action, snaps, &eligible);
     PlanTemplate {
-        plan: Plan { action: action.clone(), eligible, skipped, considered: snaps.len(), warning },
+        plan: Plan {
+            action: Some(action.clone()),
+            eligible,
+            skipped,
+            considered: snaps.len(),
+            warning,
+        },
         now,
         policy: policy.clone(),
     }
@@ -274,7 +290,18 @@ impl Plan {
     }
 
     pub fn view(&self) -> PlanView {
-        let w = words(&self.action);
+        let w = match &self.action {
+            Some(action) => words(action),
+            // Only an undo plan has no template, and only when nothing in its
+            // batch can be undone: it names no reset, because it has none.
+            None => Words {
+                verb: "Undo in",
+                qualifier: None,
+                will: "will undo",
+                rationale: "",
+                show_commands: false,
+            },
+        };
         let eligible = (!self.eligible.is_empty()).then(|| PlanRow {
             count: self.eligible.len(),
             phrase: w.will.to_string(),
@@ -320,9 +347,10 @@ impl Plan {
             skips,
             variants,
             confirm_label: (!self.is_empty()).then(|| header(&w, self.eligible.len())),
-            confirm_guard: (!self.is_empty())
-                .then(|| guard(&self.action, self.eligible.len()))
-                .flatten(),
+            confirm_guard: match &self.action {
+                Some(action) if !self.is_empty() => guard(action, self.eligible.len()),
+                _ => None,
+            },
             warning: self.warning.clone(),
             empty_note: match (self.selected(), self.is_empty()) {
                 (0, _) => Some("Nothing selected.".to_string()),
@@ -394,10 +422,7 @@ pub fn undo(
     }
 
     let considered = jobs.len();
-    let template = eligible.iter().map(|(_, a)| a.clone()).next().unwrap_or(Action::Reset {
-        to: git_scylla_core::Oid::parse("0000000").expect("static oid"),
-        mode: ResetMode::Hard,
-    });
+    let template = eligible.first().map(|(_, a)| a.clone());
     PlanTemplate {
         plan: Plan { action: template, eligible, skipped, considered, warning: None },
         now,
@@ -408,10 +433,7 @@ pub fn undo(
 pub(crate) fn no_undo(now: SystemTime, policy: &Policy) -> PlanTemplate {
     PlanTemplate {
         plan: Plan {
-            action: Action::Reset {
-                to: git_scylla_core::Oid::parse("0000000").expect("static oid"),
-                mode: ResetMode::Hard,
-            },
+            action: None,
             eligible: Vec::new(),
             skipped: Vec::new(),
             considered: 0,
@@ -478,7 +500,7 @@ pub fn resolve(t: PlanTemplate, snaps: &[RepoSnapshot], answers: &RefAnswers) ->
     }
     p.eligible = kept;
     // The first pass warned about rows this pass may have dropped.
-    p.warning = warn_about(&p.action, snaps, &p.eligible);
+    p.warning = p.action.as_ref().and_then(|a| warn_about(a, snaps, &p.eligible));
     p
 }
 
@@ -861,7 +883,7 @@ mod tests {
 
     fn on_branch(name: &str, branch: &str) -> RepoSnapshot {
         let mut s = tracked(name, 0, 0);
-        s.head = Head::Branch(branch.into());
+        s.head = Some(Head::Branch(branch.into()));
         s
     }
 
@@ -1202,7 +1224,7 @@ mod tests {
     #[test]
     fn a_detached_head_may_be_left_for_the_default_branch() {
         let mut snap = on_branch("r", "main");
-        snap.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+        snap.head = Some(Head::Detached(Oid::parse("deadbeef").unwrap()));
         snap.upstream = None;
         let resolved = one(to_default(), snap, default_is("main")).expect("eligible");
         assert_eq!(resolved.to_string(), "git checkout main");
@@ -1211,7 +1233,7 @@ mod tests {
     #[test]
     fn checking_out_the_default_branch_is_planned_with_no_route_off_the_machine() {
         let mut snap = hosted("a");
-        snap.head = Head::Branch("wip".into());
+        snap.head = Some(Head::Branch("wip".into()));
         let p = plan(&to_default(), &[snap], &Selection::All, NOW, &Policy::default(), false).plan;
         assert_eq!(p.eligible.len(), 1, "{:?}", p.skipped);
     }
@@ -1306,7 +1328,7 @@ mod tests {
     #[test]
     fn a_detached_head_is_not_stranded_and_says_why() {
         let mut snap = on_branch("r", "main");
-        snap.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+        snap.head = Some(Head::Detached(Oid::parse("deadbeef").unwrap()));
         snap.upstream = None;
         let p = plan_all(&leave_gone(), &[snap]);
         assert_eq!(p.skipped[0].1, SkipReason::DetachedHead);
@@ -1330,7 +1352,7 @@ mod tests {
         }
         let mut r = tracked("rebasing", 0, 3);
         r.op = Some(InProgress::Rebase);
-        r.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+        r.head = Some(Head::Detached(Oid::parse("deadbeef").unwrap()));
         snaps.push(r);
         snaps
     }
@@ -1393,6 +1415,57 @@ mod tests {
         assert!(out.contains("Nothing to do"), "{out}");
     }
 
+    /// A job from batch 1 that ran `action` in `snap` and finished.
+    fn ran(action: Action, snap: &RepoSnapshot) -> Job {
+        let mut job = Job::queued(
+            git_scylla_core::JobId(1),
+            Some(git_scylla_core::BatchId(1)),
+            git_scylla_core::JobOrigin::User,
+            snap.id.clone(),
+            action,
+        );
+        job.state = JobState::Ok;
+        job
+    }
+
+    #[test]
+    fn an_undo_with_nothing_eligible_carries_no_reset() {
+        let snap = base("a");
+        let fetched = ran(Action::Fetch { prune: false, tags: false }, &snap);
+        let p = undo(&[fetched], &[snap], NOW, &Policy::default()).plan;
+        assert!(p.is_empty());
+        assert_eq!(p.action, None);
+
+        let v = p.view();
+        assert_eq!(v.headline, "Undo in 1 repo");
+        assert_eq!(v.confirm_label, None);
+        assert_eq!(v.confirm_guard, None);
+        let out = p.render();
+        assert!(!out.to_lowercase().contains("reset"), "{out}");
+        assert!(out.contains("Nothing to do"), "{out}");
+    }
+
+    #[test]
+    fn an_undo_of_nothing_at_all_says_nothing_was_selected() {
+        let p = no_undo(NOW, &Policy::default()).plan;
+        assert_eq!(p.action, None);
+        let out = p.render();
+        assert_eq!(out, "Undo in 0 repos\n  nothing selected\n");
+    }
+
+    #[test]
+    fn a_plan_with_no_template_cannot_carry_rows_to_run() {
+        let json = serde_json::json!({
+            "action": null,
+            "eligible": [["/r/a", { "type": "StashPop" }]],
+            "skipped": [],
+            "considered": 1,
+            "warning": null,
+        });
+        let err = serde_json::from_value::<Plan>(json).unwrap_err();
+        assert!(err.to_string().contains("no action"), "{err}");
+    }
+
     #[test]
     fn a_plan_over_no_repositories_at_all_does_not_panic() {
         let p = plan_all(&Action::Fetch { prune: false, tags: false }, &[]);
@@ -1443,7 +1516,7 @@ mod tests {
         let p = plan_all(&template, &[tracked("a", 0, 3)]);
         assert_eq!(p.eligible.len(), 1);
         assert_eq!(p.eligible[0].1, template);
-        assert_eq!(p.action, template);
+        assert_eq!(p.action, Some(template));
     }
 
     #[test]

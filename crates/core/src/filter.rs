@@ -13,7 +13,7 @@
 //!           repository name as a case-insensitive subsequence
 //! ```
 
-use crate::{Badge, Head, InProgress, RepoKind, RepoSnapshot};
+use crate::{Badge, InProgress, RepoKind, RepoSnapshot};
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -233,10 +233,7 @@ impl Term {
     fn matches(&self, s: &RepoSnapshot) -> bool {
         match self {
             Term::Badge(b) => s.badge() == *b,
-            Term::Branch(g) => match &s.head {
-                Head::Branch(b) | Head::Unborn(b) => g.matches(b),
-                Head::Detached(_) => false,
-            },
+            Term::Branch(g) => s.branch().is_some_and(|b| g.matches(b)),
             Term::Name(g) => g.matches(s.id.name()),
             Term::NameFuzzy(needle) => fuzzy_match(needle, s.id.name()),
             Term::Path(g) => g.matches(&s.path.to_string_lossy()),
@@ -381,7 +378,7 @@ mod tests {
 
     fn snap(path: &str, branch: &str) -> RepoSnapshot {
         let mut s = RepoSnapshot::stub(path);
-        s.head = Head::Branch(branch.into());
+        s.head = Some(Head::Branch(branch.into()));
         s
     }
 
@@ -461,7 +458,7 @@ mod tests {
     #[test]
     fn detached_head_matches_no_branch_glob() {
         let mut s = snap("/r", "main");
-        s.head = Head::Detached(crate::Oid::parse("deadbeef").unwrap());
+        s.head = Some(Head::Detached(crate::Oid::parse("deadbeef").unwrap()));
         assert!(!Filter::parse("branch:*").unwrap().matches(&s));
         assert!(Filter::parse("!branch:*").unwrap().matches(&s));
     }

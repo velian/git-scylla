@@ -302,7 +302,7 @@ async fn a_job_that_will_not_finish_is_killed_by_its_deadline() {
         mutating: true,
     };
     let p = Plan {
-        action: stall.clone(),
+        action: Some(stall.clone()),
         eligible: snaps.iter().map(|s| (s.id.clone(), stall.clone())).collect(),
         skipped: vec![],
         considered: snaps.len(),
@@ -343,7 +343,7 @@ async fn a_local_job_past_its_own_deadline_is_killed_and_says_how_long_it_had() 
         mutating: true,
     };
     let p = Plan {
-        action: stall.clone(),
+        action: Some(stall.clone()),
         eligible: snaps.iter().map(|s| (s.id.clone(), stall.clone())).collect(),
         skipped: vec![],
         considered: snaps.len(),
@@ -456,7 +456,7 @@ async fn cancelling_a_batch_leaves_no_orphaned_processes() {
         eligible.push((s.id.clone(), action));
     }
     let p = Plan {
-        action: eligible[0].1.clone(),
+        action: Some(eligible[0].1.clone()),
         eligible,
         skipped: vec![],
         considered: snaps.len(),
@@ -555,7 +555,7 @@ async fn cancelling_a_queued_job_does_not_free_a_repository_another_job_holds() 
         mutating: true,
     };
     let against = |a: &Action| Plan {
-        action: a.clone(),
+        action: Some(a.clone()),
         eligible: vec![(repo.clone(), a.clone())],
         skipped: vec![],
         considered: 1,
@@ -980,7 +980,7 @@ async fn the_event_stream_alone_is_enough_to_build_the_drawer() {
 /// starts, after one event per row, with no repository on disk.
 fn skipping(n: usize) -> Plan {
     Plan {
-        action: Action::Fetch { prune: false, tags: false },
+        action: Some(Action::Fetch { prune: false, tags: false }),
         eligible: Vec::new(),
         skipped: (0..n)
             .map(|i| (RepoId::from_canonical(format!("/nowhere/r{i}")), SkipReason::NoRemote))
@@ -1033,7 +1033,7 @@ async fn a_batch_with_a_job_still_running_says_so() {
         mutating: false,
     };
     let p = Plan {
-        action: stall.clone(),
+        action: Some(stall.clone()),
         eligible: vec![(snaps[0].id.clone(), stall)],
         skipped: vec![],
         considered: 1,

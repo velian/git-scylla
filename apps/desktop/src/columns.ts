@@ -32,14 +32,17 @@ export function relativeTo(path: string, roots: string[]): string {
   return rest === "" ? basename(path) : rest;
 }
 
+/** What `HEAD` names. A failed probe read none, and says so as `?`, like the CLI. */
 export function branch(row: RepoRow): string {
-  switch (row.head.type) {
+  const { head } = row;
+  if (head === null) return "?";
+  switch (head.type) {
     case "Branch":
-      return row.head.value;
+      return head.value;
     case "Unborn":
-      return `${row.head.value} (unborn)`;
+      return `${head.value} (unborn)`;
     case "Detached":
-      return `(${row.head.value.slice(0, 7)})`;
+      return `(${head.value.slice(0, 7)})`;
   }
 }
 

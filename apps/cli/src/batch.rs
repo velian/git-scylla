@@ -362,7 +362,7 @@ mod tests {
     /// starts, after one event per row, with no repository on disk.
     fn skipping(n: usize) -> Plan {
         Plan {
-            action: Action::Fetch { prune: false, tags: false },
+            action: Some(Action::Fetch { prune: false, tags: false }),
             eligible: Vec::new(),
             skipped: (0..n)
                 .map(|i| (RepoId::from_canonical(format!("/nowhere/r{i}")), SkipReason::NoRemote))

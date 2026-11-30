@@ -3,4 +3,12 @@ import type { Action } from "./Action";
 import type { RepoId } from "./RepoId";
 import type { SkipReason } from "./SkipReason";
 
-export type Plan = { action: Action, eligible: Array<[RepoId, Action]>, skipped: Array<[RepoId, SkipReason]>, considered: number, warning: string | null, };
+export type Plan = { 
+/**
+ * The template every row was resolved from.
+ *
+ * `None` only for an undo plan in which nothing can be undone: with no
+ * row to repair there is no reset to name, and a placeholder would
+ * present the plan as one. Such a plan has no eligible rows.
+ */
+action: Action | null, eligible: Array<[RepoId, Action]>, skipped: Array<[RepoId, SkipReason]>, considered: number, warning: string | null, };

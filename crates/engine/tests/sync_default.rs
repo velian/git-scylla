@@ -424,10 +424,10 @@ async fn each_repository_gets_its_own_default_branch_without_a_filesystem() {
         vec![
             FakeRepo::new(root.join("r0-main"))
                 .default_branch("main")
-                .snapshot(|s| s.head = Head::Branch("feature".into())),
+                .snapshot(|s| s.head = Some(Head::Branch("feature".into()))),
             FakeRepo::new(root.join("r1-master"))
                 .default_branch("master")
-                .snapshot(|s| s.head = Head::Branch("feature".into())),
+                .snapshot(|s| s.head = Some(Head::Branch("feature".into()))),
         ],
     )
     .await;
@@ -450,7 +450,7 @@ async fn already_on_the_trunk_with_a_dirty_tree_is_refused_once_the_trunk_is_nam
         vec![
             FakeRepo::new(root.join("on-trunk")).snapshot(|s| s.work.modified = 1),
             FakeRepo::new(root.join("off-trunk")).snapshot(|s| {
-                s.head = Head::Branch("feature".into());
+                s.head = Some(Head::Branch("feature".into()));
                 s.work.modified = 1;
             }),
         ],

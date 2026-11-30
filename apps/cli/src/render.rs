@@ -148,10 +148,10 @@ fn pad(s: &str, w: usize) -> String {
 }
 
 fn branch_cell(s: &RepoSnapshot) -> String {
-    if !s.is_trustworthy() {
+    let Some(head) = s.head.as_ref().filter(|_| s.is_trustworthy()) else {
         return "?".into();
-    }
-    match &s.head {
+    };
+    match head {
         Head::Branch(b) => b.clone(),
         Head::Unborn(b) => format!("{b} (unborn)"),
         Head::Detached(oid) => format!("({})", oid.short()),
@@ -216,14 +216,17 @@ mod tests {
         assert_eq!(branch_cell(&s), "?");
         s.outcome = ProbeOutcome::Timeout;
         assert_eq!(branch_cell(&s), "?");
+
+        let failed = RepoSnapshot::failed(s.id.clone(), s.kind.clone(), s.probed_at, s.outcome);
+        assert_eq!(branch_cell(&failed), "?");
     }
 
     #[test]
     fn detached_and_unborn_heads_are_distinguishable() {
         let mut s = snap();
-        s.head = Head::Detached(git_scylla_core::Oid::parse("deadbeefcafe").unwrap());
+        s.head = Some(Head::Detached(git_scylla_core::Oid::parse("deadbeefcafe").unwrap()));
         assert_eq!(branch_cell(&s), "(deadbee)");
-        s.head = Head::Unborn("main".into());
+        s.head = Some(Head::Unborn("main".into()));
         assert_eq!(branch_cell(&s), "main (unborn)");
     }
 

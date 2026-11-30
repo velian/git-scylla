@@ -271,7 +271,7 @@ async fn background_fetching_yields_while_a_user_batch_runs() {
         mutating: true,
     };
     let plan = Plan {
-        action: stall.clone(),
+        action: Some(stall.clone()),
         eligible: snaps.iter().map(|s| (s.id.clone(), stall.clone())).collect(),
         skipped: vec![],
         considered: snaps.len(),

@@ -176,7 +176,9 @@ pub struct Batch {
     pub id: BatchId,
     /// The **template** the plan was built from. Each job carries its own
     /// resolved action, which may differ per repository.
-    pub action: Action,
+    ///
+    /// `None` for an undo with nothing to undo, whose plan had no template.
+    pub action: Option<Action>,
     pub origin: JobOrigin,
     pub jobs: Vec<JobId>,
     /// The batch this one undoes, if it is an undo.
