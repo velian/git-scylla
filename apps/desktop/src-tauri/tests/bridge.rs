@@ -81,16 +81,27 @@ fn mock_app(
 }
 
 /// Quit the way a person does: the last window goes, and the app's own
-/// event handler sees the exit through. Returns once the event loop has.
-fn quit(app: tauri::App<MockRuntime>) {
-    app.run(|handle, event| {
+/// event handler sees the exit through. Returns once the event loop has, with
+/// how long quitting took from the loop running.
+///
+/// Timed from `Ready` because the loop starting is not part of quitting:
+/// on macOS it brings up AppKit, which a test binary pays for on its first
+/// loop by registering with LaunchServices and reading every file beside it
+/// in `target/debug/deps`. That is seconds under load, and the real app has
+/// paid it long before anyone quits.
+fn quit(app: tauri::App<MockRuntime>) -> std::time::Duration {
+    let running = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = std::rc::Rc::clone(&running);
+    app.run(move |handle, event| {
         // The window can only be closed once the loop is running, or the mock
         // runtime removes it without telling anyone.
         if let tauri::RunEvent::Ready = event {
+            seen.set(Some(std::time::Instant::now()));
             handle.get_webview_window("main").unwrap().destroy().unwrap();
         }
         git_scylla_desktop_lib::on_run_event(handle, event);
     });
+    running.get().expect("the event loop never ran").elapsed()
 }
 
 fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -774,16 +785,20 @@ fn app_engine() -> Config {
     Config { cache: git_scylla_engine::CacheMode::ReadWrite, ..Config::default() }
 }
 
-/// A `git` alias that ignores `SIGTERM`, sleeping a second at a time, and
-/// leaves `marker` behind if it is still alive five seconds later.
+/// A `git` alias that ignores `SIGTERM`, sleeping a second at a time for a
+/// minute, and writes its pid to `stubborn.pid` in `dir` as it starts.
 ///
 /// A second at a time because a group `SIGTERM` kills the `sleep` and the
 /// trapping shell falls through to the next one: only `SIGKILL` stops it.
-fn stubborn(dir: &Path, marker: &Path) -> Action {
+/// A minute so that it cannot end on its own while a test is looking for it,
+/// however slowly the machine runs.
+fn stubborn(dir: &Path) -> Action {
     let script = dir.join("stubborn.sh");
+    let pid = dir.join("stubborn.pid");
     std::fs::write(
         &script,
-        "#!/bin/sh\ntrap '' TERM\nfor i in 1 2 3 4 5; do sleep 1; done\ntouch \"$1\"\n",
+        "#!/bin/sh\ntrap '' TERM\necho $$ > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\n\
+         i=0\nwhile [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -794,7 +809,7 @@ fn stubborn(dir: &Path, marker: &Path) -> Action {
     Action::Custom {
         args: vec![
             "-c".into(),
-            format!("alias.stall=!{} {}", script.display(), marker.display()),
+            format!("alias.stall=!{} {}", script.display(), pid.display()),
             "stall".into(),
         ],
         // A network job, for the longer deadline: the job's own timeout must
@@ -830,22 +845,46 @@ fn run_in_flight(window: &WebviewWindow<MockRuntime>, root: &Path, action: Actio
     });
 }
 
+/// The pid the stubborn script in `dir` wrote as it started, once it has.
+fn stubborn_pid(dir: &Path) -> u32 {
+    eventually("the stubborn script to start", || {
+        std::fs::read_to_string(dir.join("stubborn.pid")).ok()?.trim().parse().ok()
+    })
+}
+
+fn is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
 #[test]
 fn quitting_the_app_leaves_no_git_running() {
     let _state = StateDir::new();
     let tmp = tempfile::tempdir().unwrap();
     let root = repos(tmp.path(), 1);
-    let marker = tmp.path().join("survived");
     let (app, window) = mock_app(app_engine(), Default::default());
-    run_in_flight(&window, &root, stubborn(tmp.path(), &marker));
+    run_in_flight(&window, &root, stubborn(tmp.path()));
+    // A job is running before its `git` is: wait for the script itself, or
+    // quitting could beat it to the start and there would be nothing to kill.
+    let pid = stubborn_pid(tmp.path());
 
-    let started = std::time::Instant::now();
-    quit(app);
-    let took = started.elapsed();
+    let took = quit(app);
 
-    // Past the point the stubborn job would have finished on its own.
-    std::thread::sleep(std::time::Duration::from_secs(6));
-    assert!(!marker.exists(), "a git started by the app outlived quitting it");
+    // A killed shell is a zombie until launchd reaps it, which is quick but
+    // not instant once its parent `git` has gone too.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while is_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let survived = is_alive(pid);
+    if survived {
+        let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+    assert!(!survived, "a git started by the app outlived quitting it");
     assert!(took < git_scylla_desktop_lib::QUIT_LIMIT, "quitting took {took:?}");
 }
 
@@ -877,9 +916,9 @@ fn quitting_does_not_wait_for_ever_on_the_engine() {
     let _state = StateDir::new();
     let tmp = tempfile::tempdir().unwrap();
     let root = repos(tmp.path(), 1);
-    let marker = tmp.path().join("survived");
     let window = mock_app(app_engine(), Default::default()).1;
-    run_in_flight(&window, &root, stubborn(tmp.path(), &marker));
+    run_in_flight(&window, &root, stubborn(tmp.path()));
+    let pid = stubborn_pid(tmp.path());
 
     // Shorter than the stubborn job takes to be killed, so the engine is
     // still waiting for it when the app stops waiting for the engine.
@@ -887,5 +926,7 @@ fn quitting_does_not_wait_for_ever_on_the_engine() {
     let started = std::time::Instant::now();
     tauri::async_runtime::block_on(window.state::<App>().shut_down(limit));
     let took = started.elapsed();
+    // The engine kills it in its own time, which this test does not wait for.
+    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
     assert!(took < limit * 3, "shutting down took {took:?} against a limit of {limit:?}");
 }
