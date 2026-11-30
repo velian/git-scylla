@@ -1,10 +1,17 @@
 //! Undo.
 
-use git_scylla_core::{Action, JobOrigin, JobState, PullMode, ResetMode, SkipReason};
+use git_scylla_core::{
+    Action, JobOrigin, JobState, PullMode, RepoId, RepoSnapshot, ResetMode, SkipReason,
+};
 use git_scylla_engine::{Config, Engine, EngineHandle, Event, Plan, Policy, Selection};
+use git_scylla_probe::{
+    BoxFuture, GitCliProbe, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest,
+};
 use git_scylla_testkit::{git, hermetic_env};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{mpsc, Semaphore};
 
 fn world(dir: &Path, n: usize) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
@@ -60,6 +67,58 @@ async fn settle(h: &EngineHandle) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = h.snapshot().await;
+}
+
+/// A real probe that, once told to, holds one repository's probes until the
+/// test lets them go: a `git status` that has not come back.
+struct Held {
+    inner: GitCliProbe,
+    repo: Mutex<Option<RepoId>>,
+    entered: mpsc::UnboundedSender<()>,
+    release: Arc<Semaphore>,
+}
+
+impl Held {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+        let (entered, entered_rx) = mpsc::unbounded_channel();
+        let probe = Self {
+            inner: GitCliProbe::hermetic(),
+            repo: Mutex::new(None),
+            entered,
+            release: Arc::new(Semaphore::new(0)),
+        };
+        (Arc::new(probe), entered_rx)
+    }
+
+    fn hold(&self, repo: &RepoId) {
+        *self.repo.lock().unwrap() = Some(repo.clone());
+    }
+
+    /// Let every held probe finish, and stop holding new ones.
+    fn release(&self) {
+        *self.repo.lock().unwrap() = None;
+        self.release.close();
+    }
+}
+
+impl Probe for Held {
+    fn probe<'a>(&'a self, req: ProbeRequest) -> BoxFuture<'a, RepoSnapshot> {
+        Box::pin(async move {
+            if self.repo.lock().unwrap().as_ref() == Some(&req.found.id) {
+                let _ = self.entered.send(());
+                let _ = self.release.acquire().await;
+            }
+            self.inner.probe(req).await
+        })
+    }
+
+    fn refs<'a>(
+        &'a self,
+        repos: Vec<RefRequest>,
+        query: RefQuery,
+    ) -> BoxFuture<'a, Vec<Result<RefAnswer, RefError>>> {
+        self.inner.refs(repos, query)
+    }
 }
 
 fn reasons(plan: &Plan) -> Vec<String> {
@@ -215,6 +274,84 @@ async fn a_repository_committed_on_top_of_is_refused() {
         reasons(&plan)
     );
     assert_eq!(plan.eligible.len(), 1);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_moved_since_the_last_probe_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = world(tmp.path(), 1);
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    let batch = pull_all(&h).await;
+    settle(&h).await;
+
+    // Moved outside the tool, and nothing has told the engine: no watcher,
+    // no refresh. The last probe it has is from before the commit.
+    git(&snaps[0].path, &["commit", "--allow-empty", "-m", "committed behind its back"]);
+
+    let plan = h.plan_undo(batch).await.unwrap();
+    assert!(plan.eligible.is_empty(), "{:?}", plan.eligible);
+    assert_eq!(plan.skipped, vec![(snaps[0].id.clone(), SkipReason::HeadMoved)]);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_whose_reprobe_does_not_come_back_is_skipped_as_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = world(tmp.path(), 2);
+    let (probe, mut entered) = Held::new();
+    let timeout = Duration::from_secs(3);
+    let engine = Engine::with_probe(Config { probe_timeout: timeout, ..config() }, probe.clone());
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    let batch = pull_all(&h).await;
+    settle(&h).await;
+
+    probe.hold(&snaps[0].id);
+    let plan = tokio::time::timeout(timeout * 5, h.plan_undo(batch))
+        .await
+        .expect("the plan waited on a probe that never came back")
+        .unwrap();
+    assert!(entered.try_recv().is_ok(), "the held repository was never probed again");
+    assert_eq!(plan.skipped, vec![(snaps[0].id.clone(), SkipReason::SnapshotStale)]);
+    assert_eq!(
+        plan.eligible.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        vec![snaps[1].id.clone()]
+    );
+
+    probe.release();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_keeps_serving_while_an_undo_waits_for_its_reprobes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = world(tmp.path(), 1);
+    let (probe, mut entered) = Held::new();
+    let engine = Engine::with_probe(config(), probe.clone());
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    let batch = pull_all(&h).await;
+    settle(&h).await;
+
+    probe.hold(&snaps[0].id);
+    let planning = tokio::spawn({
+        let h = h.clone();
+        async move { h.plan_undo(batch).await.unwrap() }
+    });
+    entered.recv().await.expect("the repository was never probed again");
+
+    let answered = tokio::time::timeout(Duration::from_secs(2), h.snapshot()).await;
+    assert!(answered.is_ok(), "the engine stopped answering while the undo waited");
+    assert!(!planning.is_finished(), "the undo was planned without waiting for its re-probe");
+
+    // Nothing moved the repository, so the fresh snapshot still allows it.
+    probe.release();
+    let plan = planning.await.unwrap();
+    assert_eq!(plan.eligible.len(), 1, "{:?}", reasons(&plan));
+    assert!(plan.skipped.is_empty(), "{:?}", reasons(&plan));
     engine.shutdown().await;
 }
 

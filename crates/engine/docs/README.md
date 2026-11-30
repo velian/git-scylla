@@ -217,6 +217,17 @@ checkout back to `branch_before`, or a reset to `head_before`), skips a job
 whose repair is undefined or whose HEAD has moved since, then runs the same
 `evaluate` gate.
 
+Those checks are only as good as the snapshot they read, and the one the
+engine holds can predate a commit made outside it — without a watcher, nothing
+says the repository changed. So asking for an undo plan re-probes every
+repository the batch touched and plans from those answers alone. Each probe is
+numbered as it starts, and only one started after the request counts: a probe
+already in flight may have read the repository before it moved. The actor does
+not wait; it keeps the reply aside, as a scan keeps its pending set, and plans
+when the last answer arrives. A repository whose answer has not come back
+within the probe timeout — still running a job, or a `git status` that hangs —
+is skipped as `SnapshotStale`, and the plan returns without it.
+
 ## Scheduling and running jobs
 
 A batch produces one `Job` per eligible repository. Each job becomes a

@@ -140,11 +140,16 @@ pub enum ScanStatus {
     Unknown,
 }
 
+/// What spawned work reports back to the actor. A probe's answer carries the
+/// number it was started under, so an undo can tell one started after it was
+/// asked for from one already in flight; an undo that has waited a probe
+/// timeout for its re-probes is told so, and plans with what it has.
 enum Internal {
     Found { scan: Option<ScanId>, found: RepoFound },
     WalkFinished { scan: Option<ScanId>, errors: Vec<DiscoveryError>, looked: Looked },
-    Probed(Box<RepoSnapshot>),
+    Probed { snap: Box<RepoSnapshot>, started: u64 },
     JobFinished { id: JobId, outcome: Box<crate::runner::JobOutcome> },
+    UndoExpired(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -426,6 +431,26 @@ impl ScanRun {
     }
 }
 
+/// An undo plan waiting for the repositories its batch touched to be probed
+/// again.
+///
+/// Undo is only safe while a repository is where the job left it, and the
+/// snapshot the engine already holds can be from before anything moved it —
+/// nothing tells the engine about a commit made outside it unless a watcher
+/// happens to be running. So the plan is built only from probes started after
+/// it was asked for.
+struct UndoWait {
+    jobs: Vec<Job>,
+    /// Probes numbered below this were started before the undo was asked for,
+    /// and may have read the repository before whatever happened to it since.
+    after: u64,
+    /// Repositories still owed a probe started after the request.
+    pending: HashSet<RepoId>,
+    /// Repositories that have had one, and whose snapshot may be planned from.
+    fresh: HashSet<RepoId>,
+    reply: oneshot::Sender<Plan>,
+}
+
 struct BatchRun {
     batch: Batch,
     cancel: CancellationToken,
@@ -451,6 +476,7 @@ struct Actor {
     jobs: HashMap<JobId, Job>,
     batches: HashMap<BatchId, BatchRun>,
     scans: HashMap<ScanId, ScanRun>,
+    undos: HashMap<u64, UndoWait>,
     /// The most recent settled scans and their errors, oldest first.
     settled_scans: VecDeque<(ScanId, Vec<DiscoveryError>)>,
 
@@ -479,6 +505,9 @@ struct Actor {
     next_job: u64,
     next_batch: u64,
     next_scan: u64,
+    next_undo: u64,
+    /// The number the next probe to start will carry back with its answer.
+    next_probe: u64,
 }
 
 impl Actor {
@@ -501,6 +530,7 @@ impl Actor {
             jobs: HashMap::new(),
             batches: HashMap::new(),
             scans: HashMap::new(),
+            undos: HashMap::new(),
             settled_scans: VecDeque::new(),
             sched,
             held: HashMap::new(),
@@ -517,6 +547,8 @@ impl Actor {
             next_job: 1,
             next_batch: 1,
             next_scan: 1,
+            next_undo: 1,
+            next_probe: 0,
         };
         (actor, internal_rx)
     }
@@ -726,11 +758,7 @@ impl Actor {
 
             Cmd::Shutdown { .. } => {}
 
-            Cmd::PlanUndo { batch, reply } => {
-                let t = self.plan_undo(batch);
-                let snaps = self.sorted_snapshots();
-                self.spawn_resolve(t, snaps, reply);
-            }
+            Cmd::PlanUndo { batch, reply } => self.plan_undo(batch, reply),
 
             Cmd::StartUndo { batch, plan, reply } => {
                 let id = self.start_batch(plan, JobOrigin::User);
@@ -879,21 +907,74 @@ impl Actor {
         });
     }
 
-    fn plan_undo(&mut self, batch: BatchId) -> PlanTemplate {
-        let now = SystemTime::now();
-        let Some(run) = self.batches.get(&batch) else {
-            return crate::plan::no_undo(now, &self.config.policy);
+    /// Ask for a re-probe of every repository `batch` touched, and plan the
+    /// undo once each has answered or a probe timeout has passed.
+    ///
+    /// The reply waits; the actor does not. The answers arrive as ordinary
+    /// probes, so everything else carries on being served in the meantime.
+    fn plan_undo(&mut self, batch: BatchId, reply: oneshot::Sender<Plan>) {
+        let Some(run) = self.batches.get(&batch).filter(|run| run.batch.undoes.is_none()) else {
+            let t = crate::plan::no_undo(SystemTime::now(), &self.config.policy);
+            self.spawn_resolve(t, Vec::new(), reply);
+            return;
         };
-        if run.batch.undoes.is_some() {
-            return crate::plan::no_undo(now, &self.config.policy);
-        }
         let jobs: Vec<Job> =
             run.batch.jobs.iter().filter_map(|id| self.jobs.get(id).cloned()).collect();
-        for job in &jobs {
-            self.request_probe(&job.repo);
+        // One the engine no longer holds is never probed, so it is not waited
+        // for either: it is planned without a snapshot, which skips it.
+        let pending: HashSet<RepoId> =
+            jobs.iter().map(|j| j.repo.clone()).filter(|r| self.found.contains_key(r)).collect();
+        for repo in &pending {
+            self.request_probe(repo);
         }
-        let snaps = self.sorted_snapshots();
-        crate::plan::undo(&jobs, &snaps, now, &self.config.policy)
+        let id = self.next_undo;
+        self.next_undo += 1;
+        let empty = pending.is_empty();
+        let after = self.next_probe;
+        self.undos.insert(id, UndoWait { jobs, after, pending, fresh: HashSet::new(), reply });
+        if empty {
+            self.finish_undo(id);
+            return;
+        }
+        let (internal, timeout) = (self.internal.clone(), self.config.probe_timeout);
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let _ = internal.send(Internal::UndoExpired(id)).await;
+        });
+    }
+
+    /// Plan undo `id` from the snapshots probed since it was asked for. A
+    /// repository still waiting has no such snapshot, and is skipped as stale.
+    fn finish_undo(&mut self, id: u64) {
+        let Some(wait) = self.undos.remove(&id) else { return };
+        let mut snaps: Vec<RepoSnapshot> =
+            wait.fresh.iter().filter_map(|r| self.snapshots.get(r).cloned()).collect();
+        snaps.sort_by(|a, b| a.path.cmp(&b.path));
+        let t = crate::plan::undo(&wait.jobs, &snaps, SystemTime::now(), &self.config.policy);
+        self.spawn_resolve(t, snaps, wait.reply);
+    }
+
+    /// Count a probe's answer towards every undo waiting on its repository,
+    /// if it started late enough to have seen what the undo needs to know.
+    fn undo_probed(&mut self, repo: &RepoId, started: u64) {
+        // An answer for a repository the engine no longer holds was not
+        // stored, so it has nothing to plan from.
+        let stored = self.found.contains_key(repo);
+        let mut ready = Vec::new();
+        for (id, wait) in &mut self.undos {
+            if started < wait.after || !wait.pending.remove(repo) {
+                continue;
+            }
+            if stored {
+                wait.fresh.insert(repo.clone());
+            }
+            if wait.pending.is_empty() {
+                ready.push(*id);
+            }
+        }
+        for id in ready {
+            self.finish_undo(id);
+        }
     }
 
     fn fetch_due(&mut self) {
@@ -1236,11 +1317,13 @@ impl Actor {
         let (probe, internal, slots) =
             (Arc::clone(&self.probe), self.internal.clone(), Arc::clone(&self.probe_slots));
         let timeout = self.config.probe_timeout;
+        let started = self.next_probe;
+        self.next_probe += 1;
         tokio::spawn(async move {
             let _permit = slots.acquire().await.expect("probe semaphore");
             let snap =
                 probe.probe(ProbeRequest { found, deadline: Instant::now() + timeout }).await;
-            let _ = internal.send(Internal::Probed(Box::new(snap))).await;
+            let _ = internal.send(Internal::Probed { snap: Box::new(snap), started }).await;
         });
     }
 
@@ -1271,9 +1354,10 @@ impl Actor {
                 self.settle_scans();
             }
 
-            Internal::Probed(snap) => {
+            Internal::Probed { snap, started } => {
                 self.traffic.finished(&snap.id);
                 let mut snap = *snap;
+                let snap_id = snap.id.clone();
                 let waiting: Vec<ScanId> = self
                     .scans
                     .iter_mut()
@@ -1298,7 +1382,10 @@ impl Actor {
                     self.emit_scan_progress(scan);
                 }
                 self.settle_scans();
+                self.undo_probed(&snap_id, started);
             }
+
+            Internal::UndoExpired(id) => self.finish_undo(id),
 
             Internal::JobFinished { id, outcome } => {
                 let Some(job) = self.jobs.get_mut(&id) else { return };
