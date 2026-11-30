@@ -110,6 +110,17 @@ export function ActionBar({
       }),
     },
     {
+      // Each repository's own trunk, resolved by the engine. No fetch, no pull.
+      label: "Check out default branch",
+      action: { type: "CheckoutDefault", value: { branch: null, only_if_upstream_gone: false } },
+    },
+    {
+      // Only repositories whose upstream a pruning fetch found gone; the local
+      // branch is kept.
+      label: "Leave branches gone on the remote",
+      action: { type: "CheckoutDefault", value: { branch: null, only_if_upstream_gone: true } },
+    },
+    {
       label: "New branch…",
       compose: {
         title: "New branch",

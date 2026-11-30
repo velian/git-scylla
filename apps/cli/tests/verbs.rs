@@ -374,3 +374,52 @@ fn a_root_that_cannot_be_read_is_a_configuration_error_not_an_empty_result() {
     let out = run(&t, &["scan", empty.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));
 }
+
+// ---- the default branch ------------------------------------------------
+
+fn branch_of(repo: &Path) -> String {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn checkout_default_plans_with_dry_run_and_switches_with_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tree(tmp.path(), 2);
+    git(&t.repos.join("r0"), &["checkout", "-b", "feature"]);
+    let root = t.repos.to_str().unwrap();
+
+    let out = run(&t, &["checkout-default", root, "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("Check out the default branch in 2 repos"), "{text}");
+    assert!(text.contains("1 will switch"), "{text}");
+    assert!(text.contains("git checkout main"), "the resolved command is not shown: {text}");
+    assert_eq!(branch_of(&t.repos.join("r0")), "feature", "--dry-run mutated something");
+
+    let out = run(&t, &["checkout-default", root, "-y"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(branch_of(&t.repos.join("r0")), "main");
+}
+
+#[test]
+fn leave_gone_moves_only_the_repository_whose_branch_was_deleted_on_the_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tree(tmp.path(), 2);
+    for name in ["r0", "r1"] {
+        let repo = t.repos.join(name);
+        git(&repo, &["checkout", "-b", "feature"]);
+        git(&repo, &["push", "-u", "origin", "feature"]);
+    }
+    git(&t.seed, &["push", "origin", "--delete", "feature"]);
+    git(&t.repos.join("r0"), &["fetch", "--prune"]);
+
+    let out = run(&t, &["leave-gone", t.repos.to_str().unwrap(), "-y"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(branch_of(&t.repos.join("r0")), "main");
+    assert_eq!(branch_of(&t.repos.join("r1")), "feature", "its upstream was never pruned here");
+}

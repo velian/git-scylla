@@ -14,6 +14,8 @@ across whichever of them match a selection expression (e.g. `dirty & branch:main
 - `fetch` / `pull` / `push` — batch the usual remote operations, with a `--daemon` mode that fetches on its own schedule
 - `stash` / `stash-pop` / `checkout` / `branch` / `commit` — batch the usual local operations, with `{repo}`/`{branch}`/`{date}` templating in messages and refs
 - `sync-default` — stash, hop to the default branch, pull, hop back, and pop, as one unit
+- `checkout-default` — switch each repository to its own default branch, without fetching or pulling
+- `leave-gone` — move repositories off branches deleted on the remote onto the default branch, keeping the old branch
 - `dev-tag` — cut the next tag in a pre-release series, resolved per repository from its own tags
 - `run -- <args>` — pass any git subcommand straight through
 - `status` / `log` — check fetch-scheduler health and inspect a past job's transcript

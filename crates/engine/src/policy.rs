@@ -81,6 +81,9 @@ pub fn evaluate(
         Action::Branch { .. } => branch(snap),
         Action::Reset { to, .. } => reset(snap, to),
         Action::SyncDefault { plan, .. } => sync_default(snap, plan.as_ref()),
+        Action::CheckoutDefault { branch, only_if_upstream_gone } => {
+            checkout_default(snap, branch.as_deref(), *only_if_upstream_gone)
+        }
         Action::DevTag { push, .. } => dev_tag(snap, push.is_some()),
         Action::Custom { .. } => custom(snap),
     }
@@ -271,6 +274,47 @@ fn sync_default(snap: &RepoSnapshot, plan: Option<&SyncPlan>) -> Eligibility {
     }
     Eligibility::Eligible
 }
+
+/// Gated like a checkout the user typed, plus the one refusal only this action
+/// can have: already there. That needs the branch resolving named, so it is
+/// the second pass that applies it.
+///
+/// A detached `HEAD` is not refused. Leaving one is a reasonable thing to ask
+/// for, and undo refuses it on its own terms.
+///
+/// `only_if_upstream_gone` adds a gate on a fact the engine derived: the
+/// current branch's remote-tracking ref is missing. That makes the action safe
+/// to run over everything — it moves only the repositories that are stranded.
+fn checkout_default(
+    snap: &RepoSnapshot,
+    branch: Option<&str>,
+    only_if_upstream_gone: bool,
+) -> Eligibility {
+    if let Some(skip) = worktree_blockers(snap) {
+        return Eligibility::Skip(skip);
+    }
+    if matches!(snap.head, Head::Unborn(_)) {
+        return Eligibility::Skip(SkipReason::UnbornBranch);
+    }
+    if only_if_upstream_gone {
+        if let Some(skip) = branch_blockers(snap) {
+            return Eligibility::Skip(skip);
+        }
+        match &snap.upstream {
+            None => return Eligibility::Skip(SkipReason::NoUpstream),
+            Some(up) if !up.is_gone() => return Eligibility::Skip(SkipReason::UpstreamExists),
+            Some(_) => {}
+        }
+    }
+    if !snap.is_clean() {
+        return Eligibility::Skip(SkipReason::DirtyWorktree);
+    }
+    if branch.is_some_and(|b| matches!(&snap.head, Head::Branch(on) if on == b)) {
+        return Eligibility::Skip(SkipReason::UpToDate);
+    }
+    Eligibility::Eligible
+}
+
 fn branch(snap: &RepoSnapshot) -> Eligibility {
     if let Some(skip) = worktree_blockers(snap) {
         return Eligibility::Skip(skip);

@@ -10,6 +10,8 @@ pub enum SkipReason {
     NoUpstream,
     /// An upstream is configured but its remote-tracking ref is gone.
     UpstreamGone,
+    /// The action is for branches whose upstream is gone, and this one's is not.
+    UpstreamExists,
     DirtyWorktree,
     OperationInProgress(InProgress),
     DetachedHead,
@@ -37,6 +39,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::UpstreamGone => {
                 f.write_str("upstream configured but its remote branch is gone")
             }
+            SkipReason::UpstreamExists => f.write_str("its upstream still exists"),
             SkipReason::DirtyWorktree => f.write_str("uncommitted changes"),
             SkipReason::OperationInProgress(op) => write!(f, "{op} in progress"),
             SkipReason::DetachedHead => f.write_str("detached HEAD"),
@@ -70,6 +73,7 @@ mod tests {
             SkipReason::UpToDate,
             SkipReason::NoUpstream,
             SkipReason::UpstreamGone,
+            SkipReason::UpstreamExists,
             SkipReason::DirtyWorktree,
             SkipReason::OperationInProgress(InProgress::Rebase),
             SkipReason::DetachedHead,
@@ -92,7 +96,7 @@ mod tests {
     fn every_variant_is_covered_by_the_test_corpus() {
         let seen: std::collections::HashSet<_> =
             all_reasons().iter().map(std::mem::discriminant).collect();
-        assert_eq!(seen.len(), 18, "SkipReason has a variant with no test coverage");
+        assert_eq!(seen.len(), 19, "SkipReason has a variant with no test coverage");
     }
 
     #[test]

@@ -148,6 +148,21 @@ fn warn_about(
                 )
             })
         }
+        // How many of the branches carry commits their upstream never had is
+        // not knowable here: once the upstream is gone, status has no
+        // ahead/behind to report. So the warning says what happens to them
+        // rather than counting.
+        Action::CheckoutDefault { only_if_upstream_gone: true, .. } => {
+            let moved = mine().count();
+            (moved > 0).then(|| {
+                let (branch, it) = if moved == 1 { ("branch", "it") } else { ("branches", "them") };
+                format!(
+                    "The local {branch} left behind {} kept, not deleted. Commits that were \
+                     never pushed stay on {it}.",
+                    if moved == 1 { "is" } else { "are" }
+                )
+            })
+        }
         Action::DevTag { .. } => {
             let dirty = mine().filter(|s| !s.is_clean()).count();
             (dirty > 0).then(|| {
@@ -193,6 +208,7 @@ fn resolve_template(template: &Action, snap: &RepoSnapshot, now: SystemTime) -> 
         | Action::StashPop
         | Action::Reset { .. }
         | Action::SyncDefault { .. }
+        | Action::CheckoutDefault { .. }
         | Action::DevTag { push: None, .. }
         | Action::Custom { .. } => template.clone(),
     }
@@ -422,7 +438,9 @@ fn query_of(action: &Action) -> Option<RefQuery> {
     match action {
         // `create: true` makes the ref rather than requiring it.
         Action::Checkout { rev, create: false } => Some(RefQuery::Exists { rev: rev.clone() }),
-        Action::SyncDefault { .. } => Some(RefQuery::DefaultBranch),
+        Action::SyncDefault { .. } | Action::CheckoutDefault { .. } => {
+            Some(RefQuery::DefaultBranch)
+        }
         Action::DevTag { .. } => Some(RefQuery::Tags),
         Action::Checkout { create: true, .. }
         | Action::Fetch { .. }
@@ -459,6 +477,8 @@ pub fn resolve(t: PlanTemplate, snaps: &[RepoSnapshot], answers: &RefAnswers) ->
         }
     }
     p.eligible = kept;
+    // The first pass warned about rows this pass may have dropped.
+    p.warning = warn_about(&p.action, snaps, &p.eligible);
     p
 }
 
@@ -477,13 +497,7 @@ fn finish(
 
         Action::SyncDefault { mode, plan: None } => {
             let Some(snap) = by_id.get(id) else { return Err(SkipReason::SnapshotStale) };
-            let default = match answers.get(id) {
-                Some(Ok(RefAnswer::DefaultBranch(Some(name)))) => name.clone(),
-                Some(Ok(RefAnswer::DefaultBranch(None))) => {
-                    return Err(SkipReason::NoDefaultBranch)
-                }
-                _ => return Err(SkipReason::SnapshotStale),
-            };
+            let default = default_branch(id, answers)?;
             let Some(back_to) = snap.branch().map(str::to_string) else {
                 return Err(SkipReason::DetachedHead);
             };
@@ -495,6 +509,11 @@ fn finish(
             Ok(Action::SyncDefault { mode, plan: Some(sync) })
         }
 
+        Action::CheckoutDefault { branch: None, only_if_upstream_gone } => {
+            let branch = default_branch(id, answers)?;
+            Ok(Action::CheckoutDefault { branch: Some(branch), only_if_upstream_gone })
+        }
+
         Action::DevTag { channel, bump, name: None, push } => {
             let Some(Ok(RefAnswer::Tags(have))) = answers.get(id) else {
                 return Err(SkipReason::SnapshotStale);
@@ -503,6 +522,19 @@ fn finish(
             Ok(Action::DevTag { channel, bump, name: Some(name), push })
         }
         _ => Ok(action),
+    }
+}
+
+/// The trunk a sync or a switch to the default branch resolves to.
+///
+/// An unreadable repository is not a trunkless one, so the two are different
+/// skips. Every action that needs a trunk asks here, so a better reason for
+/// the unreadable case changes all of them at once.
+fn default_branch(id: &RepoId, answers: &RefAnswers) -> Result<String, SkipReason> {
+    match answers.get(id) {
+        Some(Ok(RefAnswer::DefaultBranch(Some(name)))) => Ok(name.clone()),
+        Some(Ok(RefAnswer::DefaultBranch(None))) => Err(SkipReason::NoDefaultBranch),
+        _ => Err(SkipReason::SnapshotStale),
     }
 }
 
@@ -700,6 +732,21 @@ fn words(action: &Action) -> Words {
             qualifier: Some(mode.to_string()),
             will: "will sync",
             rationale: "on a branch, has a remote; work in the way is stashed and put back",
+            show_commands: true,
+        },
+        Action::CheckoutDefault { only_if_upstream_gone: false, .. } => Words {
+            verb: "Check out the default branch in",
+            qualifier: Some("no fetch, no pull".into()),
+            will: "will switch",
+            rationale: "clean, not already on its default branch",
+            show_commands: true,
+        },
+        Action::CheckoutDefault { only_if_upstream_gone: true, .. } => Words {
+            verb: "Leave branches gone on the remote in",
+            qualifier: Some("check out the default branch; local branches are kept".into()),
+            will: "will switch",
+            // "Gone" is only what the last pruning fetch recorded.
+            rationale: "upstream gone as of the last pruning fetch, clean",
             show_commands: true,
         },
         Action::DevTag { channel, bump, push, .. } => Words {
@@ -1078,6 +1125,191 @@ mod tests {
         let p = resolve(t, &snaps, &answers);
         let back: Plan = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);
+    }
+
+    fn to_default() -> Action {
+        Action::CheckoutDefault { branch: None, only_if_upstream_gone: false }
+    }
+
+    fn default_is(name: &str) -> Option<Result<RefAnswer, RefError>> {
+        Some(Ok(RefAnswer::DefaultBranch(Some(name.into()))))
+    }
+
+    #[test]
+    fn each_repository_is_switched_to_its_own_default_branch() {
+        let snaps = vec![on_branch("a", "wip"), on_branch("b", "wip"), on_branch("c", "feature")];
+        let t = plan(&to_default(), &snaps, &Selection::All, NOW, &Policy::default(), true);
+        let groups = queries_for(&t);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, RefQuery::DefaultBranch);
+
+        let mut answers = RefAnswers::new();
+        answers.insert(snaps[0].id.clone(), default_is("main").unwrap());
+        answers.insert(snaps[1].id.clone(), default_is("master").unwrap());
+        answers.insert(snaps[2].id.clone(), default_is("main").unwrap());
+        let p = resolve(t, &snaps, &answers);
+
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        let commands: Vec<String> = p.view().variants.into_iter().map(|v| v.command).collect();
+        assert_eq!(commands, ["git checkout main", "git checkout master"]);
+    }
+
+    #[test]
+    fn a_repository_already_on_its_default_branch_is_up_to_date() {
+        assert_eq!(
+            one(to_default(), on_branch("r", "main"), default_is("main")),
+            Err(SkipReason::UpToDate)
+        );
+    }
+
+    #[test]
+    fn a_repository_that_cannot_switch_is_not_asked_for_its_default_branch() {
+        let mut dirty = on_branch("dirty", "wip");
+        dirty.work.modified = 1;
+        let mut untracked = on_branch("untracked", "wip");
+        untracked.work.untracked = 1;
+        let mut rebasing = on_branch("rebasing", "wip");
+        rebasing.op = Some(InProgress::Rebase);
+        let snaps = vec![dirty, untracked, rebasing];
+
+        let t = plan(&to_default(), &snaps, &Selection::All, NOW, &Policy::default(), true);
+        assert!(queries_for(&t).is_empty(), "the first gate pass must refuse these");
+        let p = resolve(t, &snaps, &RefAnswers::new());
+        let why: Vec<SkipReason> = p.skipped.into_iter().map(|(_, why)| why).collect();
+        assert_eq!(
+            why,
+            [
+                SkipReason::DirtyWorktree,
+                SkipReason::DirtyWorktree,
+                SkipReason::OperationInProgress(InProgress::Rebase),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_default_branch_and_unreadable_refs_are_different_skips() {
+        let snap = || on_branch("r", "wip");
+        assert_eq!(
+            one(to_default(), snap(), Some(Ok(RefAnswer::DefaultBranch(None)))),
+            Err(SkipReason::NoDefaultBranch)
+        );
+        assert_eq!(
+            one(to_default(), snap(), Some(Err(unreadable()))),
+            Err(SkipReason::SnapshotStale)
+        );
+    }
+
+    #[test]
+    fn a_detached_head_may_be_left_for_the_default_branch() {
+        let mut snap = on_branch("r", "main");
+        snap.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+        snap.upstream = None;
+        let resolved = one(to_default(), snap, default_is("main")).expect("eligible");
+        assert_eq!(resolved.to_string(), "git checkout main");
+    }
+
+    #[test]
+    fn checking_out_the_default_branch_is_planned_with_no_route_off_the_machine() {
+        let mut snap = hosted("a");
+        snap.head = Head::Branch("wip".into());
+        let p = plan(&to_default(), &[snap], &Selection::All, NOW, &Policy::default(), false).plan;
+        assert_eq!(p.eligible.len(), 1, "{:?}", p.skipped);
+    }
+
+    #[test]
+    fn a_plan_carrying_an_unresolved_default_branch_is_refused_at_the_wire() {
+        let snaps = vec![on_branch("r", "wip")];
+        let t = plan(&to_default(), &snaps, &Selection::All, NOW, &Policy::default(), true);
+        let json = serde_json::to_string(&t.plan).unwrap();
+        let err = serde_json::from_str::<Plan>(&json).unwrap_err().to_string();
+        assert!(err.contains("unresolved"), "{err}");
+    }
+
+    fn leave_gone() -> Action {
+        Action::CheckoutDefault { branch: None, only_if_upstream_gone: true }
+    }
+
+    /// On `branch`, whose upstream was deleted on the remote and pruned here.
+    fn stranded(name: &str, branch: &str) -> RepoSnapshot {
+        let mut s = on_branch(name, branch);
+        s.upstream.as_mut().unwrap().sync = None;
+        s
+    }
+
+    #[test]
+    fn only_repositories_whose_upstream_is_gone_are_moved() {
+        let mut no_upstream = on_branch("untracked", "wip");
+        no_upstream.upstream = None;
+        let snaps = vec![stranded("gone", "feature"), on_branch("live", "feature"), no_upstream];
+
+        // The first pass already refuses the others: they are never asked.
+        let t = plan(&leave_gone(), &snaps, &Selection::All, NOW, &Policy::default(), true);
+        let asked: Vec<RepoId> = queries_for(&t).into_iter().flat_map(|(_, ids)| ids).collect();
+        assert_eq!(asked, [snaps[0].id.clone()]);
+
+        let answers = answered(&snaps[0].id, default_is("main"));
+        let p = resolve(t, &snaps, &answers);
+        assert_eq!(p.eligible.len(), 1);
+        assert_eq!(p.eligible[0].0, snaps[0].id);
+        assert_eq!(p.eligible[0].1.to_string(), "git checkout main");
+
+        let why: HashMap<&str, &SkipReason> =
+            p.skipped.iter().map(|(id, why)| (id.name(), why)).collect();
+        assert_eq!(why["live"], &SkipReason::UpstreamExists);
+        assert_eq!(why["untracked"], &SkipReason::NoUpstream);
+    }
+
+    #[test]
+    fn a_gone_branch_that_is_the_default_branch_is_up_to_date() {
+        assert_eq!(
+            one(leave_gone(), stranded("r", "main"), default_is("main")),
+            Err(SkipReason::UpToDate)
+        );
+    }
+
+    #[test]
+    fn a_stranded_repository_that_cannot_switch_is_refused_as_for_any_switch() {
+        let mut dirty = stranded("dirty", "feature");
+        dirty.work.staged = 1;
+        let mut merging = stranded("merging", "feature");
+        merging.op = Some(InProgress::Merge);
+        let p = plan_all(&leave_gone(), &[dirty, merging]);
+        let why: Vec<&SkipReason> = p.skipped.iter().map(|(_, why)| why).collect();
+        assert_eq!(
+            why,
+            [&SkipReason::DirtyWorktree, &SkipReason::OperationInProgress(InProgress::Merge)]
+        );
+    }
+
+    #[test]
+    fn leaving_gone_branches_warns_that_the_branches_and_their_commits_stay() {
+        let p = plan_all(&leave_gone(), &[stranded("a", "feature"), stranded("b", "fix")]);
+        let warning = p.warning.expect("moving off a branch must say what happens to it");
+        assert!(warning.contains("kept"), "{warning}");
+        assert!(warning.contains("never pushed"), "{warning}");
+
+        let nothing_moves = plan_all(&leave_gone(), &[on_branch("live", "feature")]);
+        assert_eq!(nothing_moves.warning, None);
+    }
+
+    #[test]
+    fn the_warning_describes_only_what_survives_the_second_pass() {
+        // Stranded on the branch that turns out to be the default: nothing moves,
+        // so nothing is left behind to warn about.
+        let snaps = vec![stranded("r", "main")];
+        let t = plan(&leave_gone(), &snaps, &Selection::All, NOW, &Policy::default(), true);
+        let p = resolve(t, &snaps, &answered(&snaps[0].id, default_is("main")));
+        assert!(p.eligible.is_empty());
+        assert_eq!(p.warning, None);
+    }
+
+    #[test]
+    fn a_detached_head_is_not_stranded_and_says_why() {
+        let mut snap = on_branch("r", "main");
+        snap.head = Head::Detached(Oid::parse("deadbeef").unwrap());
+        snap.upstream = None;
+        let p = plan_all(&leave_gone(), &[snap]);
+        assert_eq!(p.skipped[0].1, SkipReason::DetachedHead);
     }
 
     fn worked_example() -> Vec<RepoSnapshot> {

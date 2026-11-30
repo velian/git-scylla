@@ -41,6 +41,14 @@ pub enum Action {
         mode: PullMode,
         plan: Option<SyncPlan>,
     },
+    /// Switch to this repository's own default branch. No fetch, no pull.
+    CheckoutDefault {
+        /// `None` until resolving has named this repository's trunk.
+        branch: Option<String>,
+        /// Move only a repository whose upstream is gone — left behind by a
+        /// branch merged and deleted on the remote. The local branch is kept.
+        only_if_upstream_gone: bool,
+    },
     DevTag {
         channel: String,
         bump: crate::version::Bump,
@@ -98,7 +106,7 @@ pub fn undoability(action: &Action) -> Undoable {
     match action {
         Action::Commit { .. } => Undoable::Reset(ResetMode::Soft),
         Action::Pull { .. } | Action::StashPop => Undoable::Reset(ResetMode::Hard),
-        Action::Checkout { .. } => Undoable::Switch,
+        Action::Checkout { .. } | Action::CheckoutDefault { .. } => Undoable::Switch,
         Action::Branch { .. } => Undoable::No("creating a branch moved nothing"),
         Action::Fetch { .. } => Undoable::No("fetch only advances remote-tracking refs"),
         Action::Push { .. } => Undoable::No("the remote has already accepted the commits"),
@@ -294,6 +302,11 @@ impl Action {
             }
             Action::SyncDefault { plan: None, .. } => Vec::new(),
 
+            Action::CheckoutDefault { branch: Some(branch), .. } => {
+                vec![Step::simple(vec!["checkout".into(), branch.clone()])]
+            }
+            Action::CheckoutDefault { branch: None, .. } => Vec::new(),
+
             Action::DevTag { name: None, .. } => Vec::new(),
 
             Action::DevTag { name: Some(name), push, .. } => {
@@ -316,6 +329,7 @@ impl Action {
     pub fn is_resolved(&self) -> bool {
         match self {
             Action::SyncDefault { plan, .. } => plan.is_some(),
+            Action::CheckoutDefault { branch, .. } => branch.is_some(),
             Action::DevTag { name, .. } => name.is_some(),
             Action::Fetch { .. }
             | Action::Pull { .. }
@@ -337,6 +351,7 @@ impl Action {
             | Action::Push { .. }
             | Action::SyncDefault { .. } => true,
             Action::Checkout { .. }
+            | Action::CheckoutDefault { .. }
             | Action::Commit { .. }
             | Action::Stash { .. }
             | Action::StashPop
@@ -360,6 +375,7 @@ impl Action {
             | Action::Branch { .. }
             | Action::Reset { .. }
             | Action::SyncDefault { .. }
+            | Action::CheckoutDefault { .. }
             | Action::DevTag { .. } => true,
             Action::Custom { mutating, .. } => *mutating,
         }
@@ -380,6 +396,12 @@ impl Action {
             Action::Branch { name, .. } => format!("Branch {name}"),
             Action::Reset { .. } => "Undo".into(),
             Action::SyncDefault { .. } => "Sync default branch".into(),
+            Action::CheckoutDefault { only_if_upstream_gone: false, .. } => {
+                "Check out default branch".into()
+            }
+            Action::CheckoutDefault { only_if_upstream_gone: true, .. } => {
+                "Leave branches gone on the remote".into()
+            }
             Action::DevTag { channel, .. } => format!("Cut {channel} tag"),
             Action::Custom { args, .. } => format!("git {}", args.join(" ")),
         }
@@ -423,6 +445,8 @@ mod tests {
             },
             Action::SyncDefault { mode: PullMode::FfOnly, plan: Some(sync_plan(true)) },
             Action::SyncDefault { mode: PullMode::Rebase, plan: Some(sync_plan(false)) },
+            Action::CheckoutDefault { branch: Some("main".into()), only_if_upstream_gone: false },
+            Action::CheckoutDefault { branch: Some("trunk".into()), only_if_upstream_gone: true },
             Action::DevTag {
                 channel: "dev".into(),
                 bump: crate::version::Bump::Minor,
@@ -446,7 +470,7 @@ mod tests {
     fn every_variant_is_covered_by_the_test_corpus() {
         let seen: std::collections::HashSet<_> =
             all_actions().iter().map(std::mem::discriminant).collect();
-        assert_eq!(seen.len(), 10, "Action has a variant with no test coverage");
+        assert_eq!(seen.len(), 11, "Action has a variant with no test coverage");
     }
 
     #[test]
@@ -527,6 +551,35 @@ mod tests {
             panic!("a sync must not offer a reset that would repair nothing")
         };
         assert!(why.contains("HEAD"), "{why}");
+    }
+
+    fn to_default(branch: Option<&str>) -> Action {
+        Action::CheckoutDefault { branch: branch.map(Into::into), only_if_upstream_gone: false }
+    }
+
+    #[test]
+    fn checking_out_the_default_branch_is_a_plain_checkout_of_the_name_resolving_found() {
+        assert_eq!(argv(&to_default(Some("master"))), [["checkout", "master"]]);
+        assert!(to_default(Some("master")).is_resolved());
+    }
+
+    #[test]
+    fn an_unresolved_checkout_of_the_default_branch_runs_nothing() {
+        assert!(!to_default(None).is_resolved());
+        assert!(to_default(None).steps().is_empty());
+    }
+
+    #[test]
+    fn checking_out_the_default_branch_needs_no_network_and_undoes_as_a_switch() {
+        for gone in [false, true] {
+            let action = Action::CheckoutDefault {
+                branch: Some("main".into()),
+                only_if_upstream_gone: gone,
+            };
+            assert!(!action.is_network(), "{action:?}");
+            assert!(action.is_mutating(), "{action:?}");
+            assert_eq!(undoability(&action), Undoable::Switch, "{action:?}");
+        }
     }
 
     fn dev_tag(name: &str, push: Option<&str>) -> Action {
@@ -716,6 +769,8 @@ mod tests {
 
         let templates = [
             Action::SyncDefault { mode: PullMode::FfOnly, plan: None },
+            Action::CheckoutDefault { branch: None, only_if_upstream_gone: false },
+            Action::CheckoutDefault { branch: None, only_if_upstream_gone: true },
             Action::DevTag {
                 channel: "dev".into(),
                 bump: crate::version::Bump::Minor,

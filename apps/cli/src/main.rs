@@ -224,6 +224,33 @@ enum Command {
         mode: Mode,
     },
 
+    /// Switch every selected repository to its own default branch.
+    ///
+    /// The branch is resolved per repository, as for `sync-default`: from
+    /// `origin/HEAD`, falling back to `main` then `master`. A default branch
+    /// that exists only on the remote is created from it, as `git checkout`
+    /// does. Nothing is fetched or pulled; `sync-default` does that.
+    ///
+    /// Repositories with uncommitted changes, or with an operation in
+    /// progress, are skipped.
+    CheckoutDefault {
+        #[command(flatten)]
+        common: BatchArgs,
+    },
+
+    /// Move off branches that were deleted on the remote, onto the default
+    /// branch.
+    ///
+    /// Only repositories whose current branch's upstream is gone are moved;
+    /// everything else is skipped with a reason, so this is safe to run over a
+    /// whole working set. "Gone" is what the last fetch with `--prune`
+    /// recorded. The local branch is kept, with any commits that were never
+    /// pushed.
+    LeaveGone {
+        #[command(flatten)]
+        common: BatchArgs,
+    },
+
     /// Cut the next tag in a pre-release series, in every selected repository.
     ///
     /// The name is derived per repository from its own tags — `v1.2.3-dev0`,
@@ -457,6 +484,17 @@ async fn main() -> std::process::ExitCode {
         Command::SyncDefault { common, mode } => {
             // None: the engine resolves the default branch per repository.
             batch::run(Action::SyncDefault { mode: mode.into(), plan: None }, common).await
+        }
+
+        // None: the engine resolves the default branch per repository.
+        Command::CheckoutDefault { common } => {
+            let action = Action::CheckoutDefault { branch: None, only_if_upstream_gone: false };
+            batch::run(action, common).await
+        }
+
+        Command::LeaveGone { common } => {
+            let action = Action::CheckoutDefault { branch: None, only_if_upstream_gone: true };
+            batch::run(action, common).await
         }
 
         Command::Pull { common, mode } => {

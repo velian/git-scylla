@@ -66,6 +66,12 @@ fn columns() -> Vec<(&'static str, Action)> {
                 }),
             },
         ),
+        ("to-default", Action::CheckoutDefault { branch: None, only_if_upstream_gone: false }),
+        (
+            "to-main",
+            Action::CheckoutDefault { branch: Some("main".into()), only_if_upstream_gone: false },
+        ),
+        ("leave-gone", Action::CheckoutDefault { branch: None, only_if_upstream_gone: true }),
         (
             "undo",
             Action::Reset {
@@ -83,6 +89,7 @@ fn code(e: &Eligibility) -> String {
             SkipReason::UpToDate => "utd".into(),
             SkipReason::NoUpstream => "noup".into(),
             SkipReason::UpstreamGone => "gone".into(),
+            SkipReason::UpstreamExists => "upexist".into(),
             SkipReason::DirtyWorktree => "dirty".into(),
             SkipReason::OperationInProgress(op) => format!("op:{op}"),
             SkipReason::DetachedHead => "detach".into(),

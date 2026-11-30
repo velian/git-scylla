@@ -9,9 +9,10 @@ module header; why a decision was made belongs in `docs/adr/`.
 ## Action template
 
 An `Action` as the user chose it, before any repository has been consulted.
-`Action::SyncDefault { plan: None }` and `Action::DevTag { name: None }` are
-templates: the `Option` is the part no snapshot can fill in, and it stays `None`
-until one repository has answered for itself.
+`Action::SyncDefault { plan: None }`, `Action::CheckoutDefault { branch: None,
+.. }` and `Action::DevTag { name: None }` are templates: the `Option` is the
+part no snapshot can fill in, and it stays `None` until one repository has
+answered for itself.
 
 The distinction matters because a template is not runnable. A plan that showed
 one is claiming a uniformity the working set does not have — "create the next

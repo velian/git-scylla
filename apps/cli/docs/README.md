@@ -31,7 +31,8 @@ other exists.
 
 `main.rs` declares one `clap` enum, `Command`, with one variant per verb.
 Mutating verbs — `fetch`, `pull`, `run`, `stash`, `stash-pop`, `checkout`,
-`branch`, `commit`, `push`, `sync-default`, `dev-tag` — share a `BatchArgs`
+`branch`, `commit`, `push`, `sync-default`, `checkout-default`, `leave-gone`,
+`dev-tag` — share a `BatchArgs`
 struct for roots, `--select`, `--dry-run`, `--yes`, `--json`, `--nested`, and
 concurrency. `scan`, `status`, and `log` take their own arguments; none of
 them mutates a repository.

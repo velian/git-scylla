@@ -146,9 +146,10 @@ but the first two, since it never touches the worktree.
 It runs twice: on the template, so that a repository heading for a skip is
 never asked a ref question, and again on the resolved action, because
 `SyncDefault`'s last rule — already on the trunk, and dirty — needs a trunk
-name only resolving can supply. `PlanTemplate` carries the `now` and `policy`
-of the first pass into the second, so the two judge alike and the second can
-only differ where a resolved fact was missing the first time. Every other
+name only resolving can supply, as does `CheckoutDefault`'s "already on its
+default branch". `PlanTemplate` carries the `now` and `policy` of the first
+pass into the second, so the two judge alike and the second can only differ
+where a resolved fact was missing the first time. Every other
 variant's arm reads the snapshot and fields resolving does not touch, which is
 what makes the repeat free of surprises rather than merely cheap.
 

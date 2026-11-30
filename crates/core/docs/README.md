@@ -120,15 +120,18 @@ A closed enum, so preconditions and undo are decided exhaustively per variant.
 
 ```
 Fetch  Pull  Push  Checkout  Commit  Stash  StashPop
-Branch  Reset  SyncDefault  DevTag  Custom
+Branch  Reset  SyncDefault  CheckoutDefault  DevTag  Custom
 ```
 
-An `Action` is resolved for **one** repository. Two variants carry an `Option`
+An `Action` is resolved for **one** repository. Three variants carry an `Option`
 that is `None` in a template and `Some` once the engine has answered it for a
 given repository:
 
 - `SyncDefault { plan: Option<SyncPlan> }` — this repository's default branch,
   the branch to return to, and whether to stash first.
+- `CheckoutDefault { branch: Option<String> }` — this repository's default
+  branch, switched to and nothing more. With `only_if_upstream_gone` it moves
+  only a repository whose current branch's upstream is gone.
 - `DevTag { name: Option<String> }` — the tag name derived from this
   repository's own tags.
 
@@ -171,7 +174,8 @@ Three predicates classify every action:
   worth recording. `Fetch` is the only built-in action that is not.
 - `undoability()` → `Undoable::Reset(mode)`, `Undoable::Switch`, or
   `Undoable::No(reason)`. A `Checkout` is undone by switching, never by
-  resetting: on a branch, `reset --hard` moves that branch's pointer.
+  resetting: on a branch, `reset --hard` moves that branch's pointer. A
+  `CheckoutDefault` is undone the same way, back to the branch it left.
 
 ### `Job` — what happened
 
