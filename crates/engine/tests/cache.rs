@@ -5,8 +5,9 @@
               whole of each test, which is exactly as long as it must be held"
 )]
 
-use git_scylla_core::{ProbeOutcome, RepoId, RepoSnapshot};
-use git_scylla_engine::{Config, Engine, Event, Policy};
+use git_scylla_core::{Action, ProbeOutcome, RepoId, RepoSnapshot, SkipReason};
+use git_scylla_discovery::DiscoveryError;
+use git_scylla_engine::{Config, Engine, Event, Policy, Selection};
 use git_scylla_probe::{
     BoxFuture, GitCliProbe, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest,
 };
@@ -136,6 +137,7 @@ async fn a_repository_the_rescan_does_not_find_is_dropped_when_the_scan_ends() {
     assert_eq!(outcome.snapshots.len(), 2, "{:?}", names(&outcome.snapshots));
     assert!(!names(&outcome.snapshots).contains(&"r01".to_string()));
     engine.shutdown().await;
+    assert_eq!(cached(&roots), vec![root.join("r00"), root.join("r02")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -286,6 +288,143 @@ async fn a_probe_answer_for_a_removed_repository_does_not_rewrite_the_cache() {
         !state.path().join("cache.json").exists(),
         "the dropped answer marked the cache as needing a write"
     );
+}
+
+/// The repositories the cache file for `roots` holds rows for.
+fn cached(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = git_scylla_store::Cache::load_for(roots)
+        .map(|c| c.repos.into_iter().map(|s| s.path).collect())
+        .unwrap_or_default();
+    paths.sort();
+    paths
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_scan_leaves_the_cached_rows_it_did_not_confirm() {
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 3);
+    let roots = vec![root.clone()];
+    assert_eq!(one_run(roots.clone()).await, 3);
+
+    // Gone from disk, so no scan can confirm it: only one that looked
+    // everywhere may conclude it is gone for good.
+    std::fs::remove_dir_all(root.join("r01")).unwrap();
+
+    // One repository's probe is held, so the scan cannot settle before the
+    // cancel has been taken, however far its walk got.
+    let (entered_tx, _entered) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let probe = Arc::new(Held {
+        inner: GitCliProbe::hermetic(),
+        repo: RepoId::from_canonical(root.join("r00")),
+        entered: entered_tx,
+        release: Arc::clone(&release),
+    });
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+    let mut events = h.subscribe();
+    let scan = h.start_scan(roots.clone(), false).await.unwrap();
+    h.cancel_scan(scan).await.unwrap();
+    let _ = h.snapshot().await.unwrap();
+    release.add_permits(1);
+    loop {
+        match events.recv().await.unwrap() {
+            Event::ScanDone { scan: done, .. } if done == scan => break,
+            Event::ReposRemoved(ids) => panic!("a cancelled scan removed {ids:?}"),
+            _ => continue,
+        }
+    }
+
+    let snaps = h.snapshot().await.unwrap();
+    let r01 = snaps.iter().find(|s| s.id.name() == "r01").expect("the cached row was removed");
+    assert!(r01.from_cache, "a row nothing confirmed must still say it came from the cache");
+    engine.shutdown().await;
+
+    assert!(cached(&roots).contains(&root.join("r01")), "the cache was rewritten without it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_that_is_not_there_keeps_its_cached_rows() {
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let drive = repos(&tmp.path().join("drive"), 1);
+    let home = repos(&tmp.path().join("home"), 2);
+    let roots = vec![drive.clone(), home.clone()];
+    assert_eq!(one_run(roots.clone()).await, 3);
+
+    // The drive is unplugged, and a repository on the root that is there is
+    // deleted: the scan looked for the second and could not look for the first.
+    let unplugged = tmp.path().join("unplugged");
+    std::fs::rename(tmp.path().join("drive"), &unplugged).unwrap();
+    std::fs::remove_dir_all(home.join("r01")).unwrap();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let outcome = h.scan_to_completion(roots.clone(), false).await.unwrap();
+    assert!(
+        outcome.errors.contains(&DiscoveryError::UnusableRoot(drive.clone())),
+        "{:?}",
+        outcome.errors
+    );
+    let rows: Vec<(PathBuf, bool)> =
+        outcome.snapshots.iter().map(|s| (s.path.clone(), s.from_cache)).collect();
+    assert_eq!(
+        rows,
+        vec![(drive.join("r00"), true), (home.join("r00"), false)],
+        "the unplugged drive's row stays, still from the cache; the deleted one goes"
+    );
+
+    // Kept is not current: nothing that needs a fresh snapshot may use it.
+    let kept = RepoId::from_canonical(drive.join("r00"));
+    for action in
+        [Action::Fetch { prune: true, tags: false }, Action::Stash { include_untracked: false }]
+    {
+        let plan = h.plan(action.clone(), Selection::All).await.unwrap();
+        assert!(
+            plan.skipped.contains(&(kept.clone(), SkipReason::SnapshotStale)),
+            "{action:?} was offered a row from the cache: {plan:?}"
+        );
+        assert!(plan.eligible.iter().all(|(id, _)| *id != kept), "{action:?}: {plan:?}");
+    }
+    engine.shutdown().await;
+
+    assert_eq!(cached(&roots), vec![drive.join("r00"), home.join("r00")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_the_walk_cannot_read_keeps_the_cached_rows_inside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 3);
+    let roots = vec![root.clone()];
+    assert_eq!(one_run(roots.clone()).await, 3);
+
+    // Access taken away (macOS privacy settings do this per directory), and a
+    // repository elsewhere in the same root deleted.
+    let locked = root.join("r01");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::remove_dir_all(root.join("r02")).unwrap();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let outcome = h.scan_to_completion(roots.clone(), false).await.unwrap();
+    engine.shutdown().await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|e| matches!(e, DiscoveryError::Unreadable { path, .. } if *path == locked)),
+        "{:?}",
+        outcome.errors
+    );
+    let rows: Vec<(PathBuf, bool)> =
+        outcome.snapshots.iter().map(|s| (s.path.clone(), s.from_cache)).collect();
+    assert_eq!(rows, vec![(root.join("r00"), false), (locked.clone(), true)]);
+    assert_eq!(cached(&roots), vec![root.join("r00"), locked]);
 }
 
 fn names(snaps: &[git_scylla_core::RepoSnapshot]) -> Vec<String> {

@@ -19,7 +19,7 @@ use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walker};
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest, RefQuery, RefRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -103,7 +103,7 @@ pub enum Event {
 
 enum Internal {
     Found { scan: Option<ScanId>, found: RepoFound },
-    WalkFinished { scan: Option<ScanId>, errors: Vec<DiscoveryError> },
+    WalkFinished { scan: Option<ScanId>, errors: Vec<DiscoveryError>, looked: Looked },
     Probed(Box<RepoSnapshot>),
     JobFinished { id: JobId, outcome: Box<crate::runner::JobOutcome> },
 }
@@ -339,6 +339,7 @@ impl Engine {
 struct ScanRun {
     stop: Arc<AtomicBool>,
     walk_done: bool,
+    looked: Looked,
     errors: Vec<DiscoveryError>,
     accepted: HashSet<RepoId>,
     pending: HashSet<RepoId>,
@@ -498,7 +499,7 @@ impl Actor {
                 self.serve_cache(&roots);
                 let id = ScanId(self.next_scan);
                 self.next_scan += 1;
-                let walker = Walker::new(roots).options(WalkOptions {
+                let walker = Walker::new(roots.clone()).options(WalkOptions {
                     nested: nested || self.config.nested,
                     max_depth: self.config.max_depth,
                 });
@@ -508,6 +509,7 @@ impl Actor {
                     ScanRun {
                         stop,
                         walk_done: false,
+                        looked: Looked::default(),
                         errors: Vec::new(),
                         accepted: HashSet::new(),
                         pending: HashSet::new(),
@@ -516,7 +518,11 @@ impl Actor {
 
                 let (found_tx, mut found_rx) = mpsc::unbounded_channel();
                 let internal = self.internal.clone();
-                let walk = tokio::task::spawn_blocking(move || walker.walk(found_tx));
+                let walk = tokio::task::spawn_blocking(move || {
+                    let (_, errors) = walker.walk(found_tx);
+                    let looked = Looked::after(&roots, &errors);
+                    (errors, looked)
+                });
                 tokio::spawn(async move {
                     while let Some(f) = found_rx.recv().await {
                         if internal
@@ -527,14 +533,19 @@ impl Actor {
                             return;
                         }
                     }
-                    let errors = match walk.await {
-                        Ok((_, errs)) => errs,
-                        Err(e) => vec![DiscoveryError::Unreadable {
-                            path: PathBuf::new(),
-                            reason: format!("the walk task failed: {e}"),
-                        }],
+                    let (errors, looked) = match walk.await {
+                        Ok(walked) => walked,
+                        Err(e) => (
+                            vec![DiscoveryError::Unreadable {
+                                path: PathBuf::new(),
+                                reason: format!("the walk task failed: {e}"),
+                            }],
+                            Looked::default(),
+                        ),
                     };
-                    let _ = internal.send(Internal::WalkFinished { scan: Some(id), errors }).await;
+                    let _ = internal
+                        .send(Internal::WalkFinished { scan: Some(id), errors, looked })
+                        .await;
                 });
                 let _ = reply.send(id);
             }
@@ -938,8 +949,11 @@ impl Actor {
             return;
         }
         self.cache_dirty = false;
-        let repos: Vec<RepoSnapshot> =
-            self.snapshots.values().filter(|s| !self.from_cache.contains(&s.id)).cloned().collect();
+        // Rows still from the cache go back as they were read. Nothing has
+        // looked where they are, so this file is the only record of them —
+        // their fetch health included — and leaving them out would lose it
+        // as surely as removing them.
+        let repos: Vec<RepoSnapshot> = self.snapshots.values().cloned().collect();
         if let Err(e) =
             git_scylla_store::Cache::new(self.cache_roots.clone(), repos, SystemTime::now()).save()
         {
@@ -976,6 +990,7 @@ impl Actor {
                 let busy = self.sched.is_busy(id);
                 if !busy {
                     self.snapshots.remove(id);
+                    self.from_cache.remove(id);
                     self.found.remove(id);
                     self.traffic.forget(id);
                 }
@@ -1001,7 +1016,9 @@ impl Actor {
                 }
             }
             let errors = walk.await.map(|(_, errs)| errs).unwrap_or_default();
-            let _ = internal.send(Internal::WalkFinished { scan: None, errors }).await;
+            // Only a scan removes cached rows, so there is nothing to vouch for.
+            let looked = Looked::default();
+            let _ = internal.send(Internal::WalkFinished { scan: None, errors, looked }).await;
         });
     }
 
@@ -1130,12 +1147,13 @@ impl Actor {
                 }
             }
 
-            Internal::WalkFinished { scan, errors } => {
+            Internal::WalkFinished { scan, errors, looked } => {
                 for e in &errors {
                     tracing::debug!(error = %e, "discovery");
                 }
                 if let Some(run) = scan.and_then(|s| self.scans.get_mut(&s)) {
                     run.walk_done = true;
+                    run.looked = looked;
                     run.errors = errors;
                 }
                 self.settle_scans();
@@ -1248,15 +1266,71 @@ impl Actor {
         let done: Vec<ScanId> =
             self.scans.iter().filter(|(_, r)| r.settled()).map(|(id, _)| *id).collect();
         for id in done {
-            let errors = self.scans.remove(&id).map(|r| r.errors).unwrap_or_default();
-            if !self.from_cache.is_empty() {
-                let unconfirmed: Vec<RepoId> =
-                    std::mem::take(&mut self.from_cache).into_iter().collect();
+            let Some(run) = self.scans.remove(&id) else { continue };
+            // A cancelled walk may have stopped anywhere, and from here one cut
+            // short cannot be told from one that had already finished.
+            let looked =
+                if run.stop.load(Ordering::Relaxed) { Looked::default() } else { run.looked };
+            let unconfirmed: Vec<RepoId> = self
+                .from_cache
+                .iter()
+                .filter(|id| self.snapshots.get(*id).is_some_and(|s| looked.covers(&s.path)))
+                .cloned()
+                .collect();
+            if !unconfirmed.is_empty() {
                 self.remove_repos(unconfirmed);
             }
+            let errors = run.errors;
             self.scan_settled = true;
             self.emit(Event::ScanDone { scan: id, errors });
         }
+    }
+}
+
+/// Where a scan's walk looked, thoroughly enough that a cached row it did not
+/// find there can be taken to be gone.
+///
+/// Only such a row may be removed. Anywhere else, not finding a repository
+/// says nothing about it — a drive that is not mounted, a directory the walk
+/// could not read — and removing its row would throw away the one record of
+/// it, fetch health included, on the strength of not having looked.
+#[derive(Debug, Default)]
+struct Looked {
+    /// The roots the walk could open, canonical, as the rows' paths are.
+    roots: Vec<PathBuf>,
+    /// Directories under them that it could not read.
+    unread: Vec<PathBuf>,
+}
+
+impl Looked {
+    /// What a walk over `roots` that reported `errors` vouches for.
+    ///
+    /// Canonicalizes the roots, so it runs on the walk's thread rather than
+    /// the actor's.
+    fn after(roots: &[PathBuf], errors: &[DiscoveryError]) -> Self {
+        // Past its limit the walk counts unreadable directories without
+        // naming them, and one could be anywhere.
+        if errors.iter().any(|e| matches!(e, DiscoveryError::MoreUnreadable(_))) {
+            return Self::default();
+        }
+        let roots = roots
+            .iter()
+            .filter(|r| !errors.contains(&DiscoveryError::UnusableRoot(r.to_path_buf())))
+            .filter_map(|r| r.canonicalize().ok())
+            .collect();
+        let unread = errors
+            .iter()
+            .filter_map(|e| match e {
+                DiscoveryError::Unreadable { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        Self { roots, unread }
+    }
+
+    fn covers(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| path.starts_with(r))
+            && !self.unread.iter().any(|d| path.starts_with(d))
     }
 }
 

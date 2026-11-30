@@ -293,6 +293,26 @@ a slow `git status` does not lift a quarantine or cut a backoff short.
 The fetch scheduler is gated on the first scan having settled: nothing
 fetches until the initial walk of the working set is done.
 
+## The startup cache
+
+Unless the cache is `CacheMode::Off`, the first scan serves the previous
+run's rows for the same roots before its walk has found anything. Each is
+marked `from_cache`, which makes it stale: nothing that needs a fresh snapshot
+may use it until a probe replaces it.
+
+A cached row that a scan did not confirm is removed when the scan settles,
+but only where the scan looked: under a root its walk could open, and not
+under a directory the walk could not read. A cancelled scan removes nothing,
+because its walk may have stopped anywhere. Elsewhere, not finding a
+repository says nothing about it — a drive that is not mounted, a directory
+macOS privacy settings have closed — so its row stays, still marked as from
+the cache, until a scan that can look there confirms or removes it.
+
+With `CacheMode::ReadWrite` the cache is written after a short debounce when
+something has changed, and again on stopping. Every row is written, those
+still from the cache as they were read, so a short scan does not take the
+previous run's fetch health with it.
+
 ## Testing
 
 `policy`, `plan`, and `sched` take every input as an argument, including
