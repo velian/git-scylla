@@ -184,7 +184,10 @@ Three predicates classify every action:
 - `undoability()` → `Undoable::Reset(mode)`, `Undoable::Switch`, or
   `Undoable::No(reason)`. A `Checkout` is undone by switching, never by
   resetting: on a branch, `reset --hard` moves that branch's pointer. A
-  `CheckoutDefault` is undone the same way, back to the branch it left.
+  `CheckoutDefault` is undone the same way, back to the branch it left. A
+  `StashPop` is not undoable: it leaves `HEAD` where it was, so a reset would
+  repair nothing, and a hard one would discard the popped work whose stash
+  entry is already gone.
 
 ### `Job` — what happened
 

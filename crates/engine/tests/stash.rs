@@ -210,3 +210,36 @@ async fn a_repository_with_no_stash_is_skipped_rather_than_attempted() {
     assert_eq!(plan.skipped[0].1, SkipReason::NoStash);
     engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pop_is_not_offered_for_undo_because_its_stash_entry_is_gone() {
+    // A pop leaves HEAD where it was and puts the work back in the worktree,
+    // having dropped the entry that held it. A reset to the old HEAD would
+    // repair nothing and, being hard, would throw away the only copy.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 2);
+    for i in 0..2 {
+        git(&root.join(format!("r{i:02}")), &["stash", "push"]);
+    }
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![root.clone()], false).await.unwrap();
+
+    let plan = h.plan(Action::StashPop, Selection::All).await.unwrap();
+    let mut events = h.subscribe();
+    let batch = h.start_batch(plan, JobOrigin::User).await.unwrap();
+    while !matches!(events.recv().await, Ok(Event::BatchDone { id, .. }) if id == batch) {}
+    assert!(h.jobs(batch).await.unwrap().iter().all(|j| j.state == JobState::Ok));
+    settle(&h).await;
+
+    let undo = h.plan_undo(batch).await.unwrap();
+    assert!(undo.eligible.is_empty(), "{:?}", undo.eligible);
+    assert_eq!(undo.skipped.len(), 2, "{:?}", undo.skipped);
+    for (_, why) in &undo.skipped {
+        assert!(
+            matches!(why, SkipReason::NotUndoable(w) if w.contains("stash")),
+            "a pop should be refused for what it did to the stash, not as {why:?}: {why}"
+        );
+    }
+    engine.shutdown().await;
+}

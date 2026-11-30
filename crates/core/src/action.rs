@@ -105,12 +105,17 @@ pub enum Undoable {
 pub fn undoability(action: &Action) -> Undoable {
     match action {
         Action::Commit { .. } => Undoable::Reset(ResetMode::Soft),
-        Action::Pull { .. } | Action::StashPop => Undoable::Reset(ResetMode::Hard),
+        Action::Pull { .. } => Undoable::Reset(ResetMode::Hard),
         Action::Checkout { .. } | Action::CheckoutDefault { .. } => Undoable::Switch,
         Action::Branch { .. } => Undoable::No("creating a branch moved nothing"),
         Action::Fetch { .. } => Undoable::No("fetch only advances remote-tracking refs"),
         Action::Push { .. } => Undoable::No("the remote has already accepted the commits"),
         Action::Stash { .. } => Undoable::No("the changes are on the stash, not in HEAD"),
+        // A pop leaves HEAD where it was, so a reset would repair nothing, and
+        // a hard one would discard the popped work whose entry is already gone.
+        Action::StashPop => {
+            Undoable::No("the changes are back in the worktree and the stash entry is gone")
+        }
         Action::SyncDefault { .. } => {
             Undoable::No("a sync leaves HEAD where it found it; only the default branch moved")
         }
@@ -578,6 +583,15 @@ mod tests {
             panic!("a sync must not offer a reset that would repair nothing")
         };
         assert!(why.contains("HEAD"), "{why}");
+    }
+
+    #[test]
+    fn a_stash_pop_cannot_be_undone_and_says_why() {
+        // The pop dropped its entry, so a hard reset would discard the only copy.
+        let Undoable::No(why) = undoability(&Action::StashPop) else {
+            panic!("a pop must never be repaired by a reset")
+        };
+        assert!(why.contains("stash"), "{why}");
     }
 
     fn to_default(branch: Option<&str>) -> Action {
