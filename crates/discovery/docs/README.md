@@ -79,17 +79,20 @@ flowchart TD
     B -->|absent| BA{"HEAD file,<br/>objects/, refs/?"}
     BA -->|yes| BARE["RepoKind::Bare"]
     BA -->|no| NONE["not a repository"]
-    C --> P{"resolved path contains"}
-    P -->|"/worktrees/"| WT["RepoKind::Worktree { main }"]
-    P -->|"/modules/"| SUB["RepoKind::Submodule { parent }"]
-    P -->|neither| N
+    C --> P{"resolved path, below<br/>the owner's .git"}
+    P -->|"worktrees/&lt;id&gt;"| WT["RepoKind::Worktree { main }"]
+    P -->|"modules/&lt;name&gt;"| SUB["RepoKind::Submodule { parent }"]
+    P -->|anything else| N
 ```
 
 A `.git` file holds `gitdir: <path>`, relative for a submodule and absolute
-for a linked worktree. The owning repository is the parent of whichever
-`.git` directory that resolved path runs through. If the owner cannot be
-resolved to a `RepoId`, the entry falls back to `RepoKind::Normal` rather than
-being dropped.
+for a linked worktree. The owning repository is the parent of the first
+`.git` directory that resolved path runs through, and the kind is decided
+only from what follows that `.git`. The directories above the owner are the
+user's to name: a repository under a directory called `worktrees` or `modules`
+still has submodules and linked worktrees of the right kind. If the owner
+cannot be resolved to a `RepoId`, the entry falls back to `RepoKind::Normal`
+rather than being dropped.
 
 A `.git` directory is never itself classified, bare or otherwise, and is
 never descended into.

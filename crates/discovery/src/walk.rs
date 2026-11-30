@@ -214,33 +214,49 @@ fn classify_git_file(dir: &Path, dot_git: &Path) -> Option<(RepoKind, PathBuf)> 
     let resolved = if raw.is_absolute() { raw.to_path_buf() } else { dir.join(raw) };
     let per_worktree_dir = resolved.canonicalize().unwrap_or(resolved);
 
-    let owner = owner_of(&per_worktree_dir);
-    let s = per_worktree_dir.to_string_lossy();
-    let kind = if s.contains("/worktrees/") {
-        match owner.as_deref().and_then(|p| RepoId::new(p).ok()) {
-            Some(main) => RepoKind::Worktree { main },
-            None => RepoKind::Normal,
+    let kind = match owner_of(&per_worktree_dir) {
+        Some((owner, Placement::Worktree)) => {
+            RepoId::new(owner).map_or(RepoKind::Normal, |main| RepoKind::Worktree { main })
         }
-    } else if s.contains("/modules/") {
-        match owner.as_deref().and_then(|p| RepoId::new(p).ok()) {
-            Some(parent) => RepoKind::Submodule { parent },
-            None => RepoKind::Normal,
+        Some((owner, Placement::Module)) => {
+            RepoId::new(owner).map_or(RepoKind::Normal, |parent| RepoKind::Submodule { parent })
         }
-    } else {
-        RepoKind::Normal
+        None => RepoKind::Normal,
     };
     Some((kind, per_worktree_dir))
 }
 
-fn owner_of(git_dir: &Path) -> Option<PathBuf> {
-    let mut acc = PathBuf::new();
-    for comp in git_dir.components() {
+/// Where a git directory a `.git` file points at sits inside its owner's
+/// `.git` directory.
+enum Placement {
+    /// `.git/worktrees/<id>`: the administrative directory of a linked worktree.
+    Worktree,
+    /// `.git/modules/<name>`: the git directory of a submodule.
+    Module,
+}
+
+/// The repository whose `.git` directory holds `git_dir`, and where in it.
+///
+/// Decided from the path below the owner's `.git` only. The directories above
+/// it are the user's to name, and a repository living under one called
+/// `worktrees` or `modules` says nothing about what its submodules or linked
+/// worktrees are.
+fn owner_of(git_dir: &Path) -> Option<(PathBuf, Placement)> {
+    let mut owner = PathBuf::new();
+    let mut comps = git_dir.components();
+    for comp in comps.by_ref() {
         if comp.as_os_str() == ".git" {
-            return Some(acc);
+            break;
         }
-        acc.push(comp);
+        owner.push(comp);
     }
-    None
+    let inside: Vec<_> = comps.map(|c| c.as_os_str()).collect();
+    let placement = match inside.as_slice() {
+        [w, _id] if *w == "worktrees" => Placement::Worktree,
+        [m, _name, ..] if *m == "modules" => Placement::Module,
+        _ => return None,
+    };
+    Some((owner, placement))
 }
 
 fn classify_bare(dir: &Path) -> Option<(RepoKind, PathBuf)> {
