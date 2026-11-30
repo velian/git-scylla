@@ -114,6 +114,26 @@ async fn a_revision_expression_is_let_through_rather_than_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_of_head_is_let_through_rather_than_refused() {
+    // `HEAD` is not under `refs/`, so reading refs cannot say it exists. That
+    // is unknown, not no, and git accepts it.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 2, 0);
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![root], false).await.unwrap();
+
+    let plan = h
+        .plan(Action::Checkout { rev: "HEAD".into(), create: false }, Selection::All)
+        .await
+        .unwrap();
+    assert_eq!(plan.eligible.len(), 2, "a checkout of HEAD was refused: {:?}", plan.skipped);
+    let (_, jobs) = run(&h, plan).await;
+    assert!(jobs.iter().all(|j| j.state == JobState::Ok), "{:?}", jobs[0].log);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dirty_repository_is_refused_and_that_is_not_negotiable() {
     let tmp = tempfile::tempdir().unwrap();
     let root = repos(tmp.path(), 2, 2);

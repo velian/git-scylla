@@ -243,9 +243,12 @@ pub(crate) fn has_ref(common_dir: &Path, rev: &str) -> Option<bool> {
     if looks_like_revision(rev) {
         return None;
     }
+    // Git tries the name as written before any of the prefixes, which is how
+    // `refs/heads/main` names a branch.
+    let as_written = rev.starts_with("refs/").then(|| rev.to_string());
     let direct =
         [format!("refs/heads/{rev}"), format!("refs/tags/{rev}"), format!("refs/remotes/{rev}")];
-    if direct.iter().any(|full| ref_exists(common_dir, full)) {
+    if as_written.iter().chain(&direct).any(|full| ref_exists(common_dir, full)) {
         return Some(true);
     }
     let remotes = std::fs::read_dir(common_dir.join("refs/remotes"))
@@ -322,8 +325,13 @@ pub(crate) fn looks_like_revision(rev: &str) -> bool {
         || rev.contains(['~', '^', ':', '@', '?', '*', '[', '\\', ' '])
         || rev.starts_with('-')
         || rev.ends_with(".lock")
-        // A raw object id is a legitimate checkout target and is not a ref.
-        || (rev.len() >= 7 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        // `HEAD` and its kin (`ORIG_HEAD`, `FETCH_HEAD`) live outside `refs/`,
+        // and `HEAD` in the per-worktree dir rather than the common one.
+        || (rev.ends_with("HEAD") && rev.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        // An object id is a legitimate checkout target and is not a ref. Git
+        // accepts one abbreviated to four characters, so a short hex name may
+        // be a branch, an object, or neither, and only git can say which.
+        || (rev.len() >= 4 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn ref_exists(common_dir: &Path, full_name: &str) -> bool {

@@ -88,7 +88,7 @@ rather than an empty `refs/`.
 | --- | --- | --- |
 | `DefaultBranch` | `Option<String>` | no `origin/HEAD` and no `main`/`master` fallback |
 | `Tags` | `Vec<String>` | no tags |
-| `Exists { rev }` | `Option<bool>` | `rev` carries revision syntax (`main~3`, an object id) and cannot be answered from the filesystem |
+| `Exists { rev }` | `Option<bool>` | `rev` carries revision syntax (`main~3`), is `HEAD` or one of its kin (`ORIG_HEAD`), or could be an object id (four or more hex digits), and cannot be answered from the filesystem |
 
 `RefError` is separate from a `None`/`false` answer: it means the repository
 itself could not be read, not that the question resolved to "no".
@@ -97,12 +97,19 @@ itself could not be read, not that the question resolved to "no".
 flowchart LR
     rev["rev"] --> looks{"looks_like_revision?"}
     looks -- yes --> none["Exists(None)\nlet the job try"]
-    looks -- no --> direct{"refs/heads,\nrefs/tags,\nrefs/remotes/&lt;rev&gt;?"}
+    looks -- no --> direct{"&lt;rev&gt; if it starts refs/,\nrefs/heads,\nrefs/tags,\nrefs/remotes/&lt;rev&gt;?"}
     direct -- found --> yes["Exists(Some(true))"]
     direct -- not found --> dwim{"any refs/remotes/*/&lt;rev&gt;?\n(loose or packed)"}
     dwim -- found --> yes
     dwim -- not found --> no["Exists(Some(false))"]
 ```
+
+`None` is "let the job try", never "no": refusing a checkout that would have
+worked is the worse failure. So anything git accepts that the refs cannot
+settle is `None` — `HEAD` lives in the per-worktree dir and the refs are read
+from the common one, and a short hex name like `beef` may be a branch, an
+abbreviated object id, or neither. A full ref name such as `refs/heads/main`
+is looked up as written first, as git does.
 
 The DWIM branch exists because `git checkout main` with no local `main`
 creates one tracking `origin/main`; a caller asking about `main` means that

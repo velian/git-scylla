@@ -219,8 +219,18 @@ impl Builder {
             ("wt", Some(true)),
             ("v1.0.0", Some(true)),
             ("no-such-branch", Some(false)),
+            // A full ref name is what git looks up first.
+            ("refs/heads/main", Some(true)),
+            ("refs/heads/no-such-branch", Some(false)),
             // Revision syntax is unanswerable from the filesystem.
             ("main~3", None),
+            // `HEAD` is per-worktree, and the refs are read from the common
+            // dir, so whether it points anywhere is not ours to say.
+            ("HEAD", None),
+            ("ORIG_HEAD", None),
+            // Git accepts an object id abbreviated to four characters, and
+            // whether one names an object is not something refs can answer.
+            ("beef", None),
         ]);
         self.refs("worktree-main", pair.clone());
         self.refs("worktree-linked", pair);
