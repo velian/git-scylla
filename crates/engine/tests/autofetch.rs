@@ -6,6 +6,7 @@ use git_scylla_core::{
 };
 use git_scylla_engine::{
     Config, Engine, EngineHandle, Event, FetchPolicy, FixedRoute, Plan, Policy, Route, Selection,
+    BACKGROUND_FETCH,
 };
 use git_scylla_probe::{BoxFuture, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest};
 use git_scylla_testkit::{git, hermetic_env};
@@ -365,6 +366,30 @@ async fn a_background_fetch_takes_the_ordinary_post_job_reprobe_path() {
         .await,
         "the fetch happened but the row never caught up"
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_fetch_runs_the_action_it_was_judged_due_against() {
+    // The other half is in `policy`: `due` judges against `BACKGROUND_FETCH`.
+    let tmp = tempfile::tempdir().unwrap();
+    let w = world(tmp.path(), 2);
+    let engine = Engine::start(config(Duration::from_millis(300)));
+    let h = engine.handle();
+    h.scan_to_completion(vec![w.repos.clone()], false).await.unwrap();
+
+    assert!(
+        wait_for(&h, Duration::from_secs(20), |snaps| {
+            snaps.iter().all(|s| s.fetch.last_attempt.is_some())
+        })
+        .await,
+        "nothing was fetched in the background"
+    );
+    let ran = h.background_jobs().await.unwrap();
+    assert!(!ran.is_empty());
+    for job in ran {
+        assert_eq!(job.action, BACKGROUND_FETCH, "{}", job.repo.name());
+    }
     engine.shutdown().await;
 }
 

@@ -313,11 +313,15 @@ stateDiagram-v2
     Quarantined --> Due: user fetch (manual_attempt)
 ```
 
+The fetch itself — prune, no tags — is `policy::BACKGROUND_FETCH`, defined
+once: `due` judges repositories against it, the engine runs it, and the
+desktop app's fetch-now command runs it early.
+
 `due` selects repositories whose schedule has come round and that still pass
-`policy::evaluate` for `Fetch`. `after_attempt` advances the schedule after
-a background attempt. `manual_attempt` resets backoff and quarantine before
-applying the same transition, so a fetch the user asked for always starts a
-clean cycle regardless of the repository's prior failures.
+`policy::evaluate` for `BACKGROUND_FETCH`. `after_attempt` advances the
+schedule after a background attempt. `manual_attempt` resets backoff and
+quarantine before applying the same transition, so a fetch the user asked for
+always starts a clean cycle regardless of the repository's prior failures.
 
 A probe does not reset fetch health. Its answer starts a repository at
 `Due` when it has a remote and at `Disabled` when it has none, and after that

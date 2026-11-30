@@ -4,7 +4,7 @@
 use crate::plan::{plan, queries_for, Plan, PlanTemplate, RefAnswers};
 use crate::policy::{
     after_attempt, due, manual_attempt, offline_attempt, Attempt, FetchPolicy, Policy,
-    Reachability, Reached,
+    Reachability, Reached, BACKGROUND_FETCH,
 };
 use crate::probe_traffic::{ProbeTraffic, Why};
 use crate::route::{KernelRoutes, Route};
@@ -1032,9 +1032,8 @@ impl Actor {
     }
 
     fn start_background_fetch(&mut self, repo: RepoId) {
-        const ACTION: Action = Action::Fetch { prune: true, tags: false };
         let id = self.alloc_job();
-        let job = Job::queued(id, None, JobOrigin::Background, repo, ACTION);
+        let job = Job::queued(id, None, JobOrigin::Background, repo, BACKGROUND_FETCH);
         self.enqueue(job, true);
     }
 

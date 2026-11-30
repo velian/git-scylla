@@ -7,7 +7,7 @@ use crate::row::RepoRow;
 use crate::state::App;
 use crate::watch;
 use git_scylla_core::{Action, BatchId, BatchSummary, JobId, JobOrigin, LogLine, RepoId};
-use git_scylla_engine::{BatchStatus, Plan, PlanView, ScanId, Selection};
+use git_scylla_engine::{BatchStatus, Plan, PlanView, ScanId, Selection, BACKGROUND_FETCH};
 use std::path::PathBuf;
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
@@ -262,8 +262,8 @@ pub async fn set_fetch_interval(app: State<'_, App>, secs: Option<u64>) -> Resul
 
 #[tauri::command]
 pub async fn fetch_now(app: State<'_, App>, id: RepoId) -> Result<BatchId> {
-    let action = Action::Fetch { prune: true, tags: false };
-    let plan = app.engine.plan(action, Selection::ids([id])).await?;
+    // The background fetch, run now rather than when its slot comes round.
+    let plan = app.engine.plan(BACKGROUND_FETCH, Selection::ids([id])).await?;
     Ok(app.engine.start_batch(plan, JobOrigin::User).await?)
 }
 

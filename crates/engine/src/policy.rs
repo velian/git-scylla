@@ -451,6 +451,15 @@ pub fn jitter(id: &RepoId, interval: Duration, pct: u8) -> Duration {
     Duration::from_millis(hash % window)
 }
 
+/// The fetch this tool runs on its own: prune, no tags.
+///
+/// The one definition. `due` judges a repository against it, the engine runs
+/// it when that repository's slot comes round, and a user's "fetch now" runs
+/// it early — the same fetch, so asking for it is the same attempt the
+/// schedule would have made.
+pub const BACKGROUND_FETCH: Action = Action::Fetch { prune: true, tags: false };
+
+/// The repositories whose background fetch should start now.
 pub fn due(
     now: SystemTime,
     snaps: &[RepoSnapshot],
@@ -460,12 +469,11 @@ pub fn due(
     if !fetch.enabled {
         return Vec::new();
     }
-    const ACTION: Action = Action::Fetch { prune: true, tags: false };
     snaps
         .iter()
         .filter(|snap| ready(now, &snap.fetch.schedule))
         // The same `evaluate` a user fetch goes through, not a second copy.
-        .filter(|snap| evaluate(&ACTION, snap, now, policy).is_eligible())
+        .filter(|snap| evaluate(&BACKGROUND_FETCH, snap, now, policy).is_eligible())
         .map(|snap| snap.id.clone())
         .collect()
 }
@@ -1283,6 +1291,28 @@ mod fetch_schedule {
         untrusted.outcome = ProbeOutcome::Error("boom".into());
         assert!(due_at(0, &[untrusted]).is_empty());
         assert_eq!(due_at(86_400, &[repo("a")]), ["a"]);
+    }
+
+    #[test]
+    fn a_repository_is_due_exactly_when_the_background_fetch_could_run_there() {
+        // Half of "what is judged due is what runs": the engine runs
+        // `BACKGROUND_FETCH`, so `due` must be asking about that action.
+        let mut untrusted = repo("untrusted");
+        untrusted.outcome = ProbeOutcome::Error("boom".into());
+        let mut bare = repo("bare");
+        bare.kind = RepoKind::Bare;
+        let mut remoteless = repo("remoteless");
+        remoteless.remotes.clear();
+        let snaps = [repo("plain"), untrusted, bare, remoteless];
+        for policy in [Policy::default(), Policy { fetch_bare: false, ..Policy::default() }] {
+            let judged = due(at(0), &snaps, &FetchPolicy::default(), &policy);
+            let runnable: Vec<RepoId> = snaps
+                .iter()
+                .filter(|s| evaluate(&BACKGROUND_FETCH, s, at(0), &policy).is_eligible())
+                .map(|s| s.id.clone())
+                .collect();
+            assert_eq!(judged, runnable, "fetch_bare: {}", policy.fetch_bare);
+        }
     }
 
     #[test]
