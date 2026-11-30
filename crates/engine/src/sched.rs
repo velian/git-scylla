@@ -11,8 +11,12 @@
 //! Permits are acquired by the scheduler, before spawning, and moved into the
 //! task so they release on drop — acquiring inside the task would let the
 //! priority class and per-host cap become mere suggestions.
+//!
+//! A job's deadline is not decided by the scheduler, but it is a limit too, so
+//! it lives here: [`Limits::deadline_for`] chooses it from the action, and the
+//! actor asks for it when it spawns the job.
 
-use git_scylla_core::{JobId, JobOrigin, RepoId};
+use git_scylla_core::{Action, JobId, JobOrigin, RepoId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,11 +33,48 @@ pub struct Limits {
     pub local: usize,
     /// Concurrent network jobs against any single host.
     pub per_host: usize,
+    /// Deadline per step for anything that talks to a remote.
     pub network_timeout: Duration,
-    /// Deadline for local jobs. Five seconds suits `checkout`/`stash`; a
-    /// caller can raise it per-action for something like `commit`, whose
-    /// hooks run the user's own test suite.
+    /// Deadline per step for local work in git's own code: a checkout, a
+    /// reset, a stash, a branch, a local tag, a custom command not marked as
+    /// network. Generous, because a checkout killed part-way leaves a
+    /// half-updated worktree, and in a large repository rewriting one takes
+    /// more than a few seconds.
     pub local_timeout: Duration,
+    /// Deadline per step for a commit. Its hooks are the user's own code,
+    /// often their test suite, and how long that takes is theirs to decide;
+    /// this is only the point at which a hung hook stops holding the
+    /// repository.
+    pub commit_timeout: Duration,
+}
+
+impl Limits {
+    /// The deadline for each step of a job running `action`.
+    ///
+    /// Matched exhaustively rather than through `Action::is_network`, so a new
+    /// action does not compile until someone has decided how long it gets
+    /// (see `docs/adr/0001-exhaustive-matches-on-action.md`).
+    pub fn deadline_for(&self, action: &Action) -> Duration {
+        match action {
+            Action::Fetch { .. }
+            | Action::Pull { .. }
+            | Action::Push { .. }
+            | Action::SyncDefault { .. }
+            | Action::DevTag { push: Some(_), .. }
+            | Action::Custom { network: true, .. } => self.network_timeout,
+            // `--no-verify` skips `pre-commit` and `commit-msg` but not
+            // `post-commit`, so a commit always runs some of the user's code.
+            Action::Commit { .. } => self.commit_timeout,
+            Action::Checkout { .. }
+            | Action::CheckoutDefault { .. }
+            | Action::Stash { .. }
+            | Action::StashPop
+            | Action::Branch { .. }
+            | Action::Reset { .. }
+            | Action::DevTag { push: None, .. }
+            | Action::Custom { network: false, .. } => self.local_timeout,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -43,7 +84,8 @@ impl Default for Limits {
             local: std::thread::available_parallelism().map_or(4, |n| n.get()),
             per_host: 3,
             network_timeout: Duration::from_secs(60),
-            local_timeout: Duration::from_secs(5),
+            local_timeout: Duration::from_secs(60),
+            commit_timeout: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -68,7 +110,6 @@ pub struct Launch {
     /// Carried so a caller that decides not to start the job can still hand
     /// it back via [`Scheduler::finished`].
     pub repo: RepoId,
-    pub timeout: Duration,
     pub permits: Permits,
 }
 
@@ -148,7 +189,6 @@ impl Scheduler {
                         launched.push(Launch {
                             job: ticket.job,
                             repo: ticket.repo.clone(),
-                            timeout: self.timeout_for(&ticket),
                             permits,
                         });
                     }
@@ -177,14 +217,6 @@ impl Scheduler {
             Ok(host) => Some(Permits { _global: global, _host: Some(host) }),
             // `global` drops here, releasing it.
             Err(_) => None,
-        }
-    }
-
-    fn timeout_for(&self, ticket: &Ticket) -> Duration {
-        if ticket.network {
-            self.limits.network_timeout
-        } else {
-            self.limits.local_timeout
         }
     }
 
@@ -443,18 +475,73 @@ mod tests {
     }
 
     #[test]
-    fn network_and_local_jobs_get_different_deadlines() {
-        let mut s = Scheduler::new(Limits {
-            network_timeout: Duration::from_secs(60),
-            local_timeout: Duration::from_secs(5),
+    fn each_action_gets_a_deadline_that_fits_it() {
+        use git_scylla_core::{version::Bump, Oid, PullMode, ResetMode, SyncPlan};
+        let limits = Limits::default();
+        let secs = |action: Action| limits.deadline_for(&action).as_secs();
+
+        // A commit runs the user's hooks.
+        assert_eq!(
+            secs(Action::Commit { message: "m".into(), stage_all: true, no_verify: false }),
+            600
+        );
+        assert_eq!(
+            secs(Action::Commit { message: "m".into(), stage_all: true, no_verify: true }),
+            600
+        );
+
+        // Local work in git's own code.
+        let tag = |push: Option<&str>| Action::DevTag {
+            channel: "dev".into(),
+            bump: Bump::Minor,
+            name: Some("v0.1.0-dev.1".into()),
+            push: push.map(str::to_string),
+        };
+        let custom =
+            |network: bool| Action::Custom { args: vec!["gc".into()], network, mutating: true };
+        for local in [
+            Action::Checkout { rev: "main".into(), create: false },
+            Action::CheckoutDefault { branch: Some("main".into()), only_if_upstream_gone: false },
+            Action::Reset { to: Oid::parse(&"a".repeat(40)).unwrap(), mode: ResetMode::Hard },
+            Action::Stash { include_untracked: true },
+            Action::StashPop,
+            Action::Branch { name: "b".into(), from: None },
+            tag(None),
+            custom(false),
+        ] {
+            assert_eq!(limits.deadline_for(&local).as_secs(), 60, "{local:?}");
+        }
+
+        // Network work keeps the deadline it always had.
+        let sync = SyncPlan { default: "main".into(), back_to: "b".into(), stash: false };
+        for network in [
+            Action::Fetch { prune: true, tags: false },
+            Action::Pull { mode: PullMode::FfOnly },
+            Action::Push { set_upstream: None, force_with_lease: false },
+            Action::SyncDefault { mode: PullMode::FfOnly, plan: Some(sync) },
+            tag(Some("origin")),
+            custom(true),
+        ] {
+            assert_eq!(limits.deadline_for(&network).as_secs(), 60, "{network:?}");
+        }
+    }
+
+    #[test]
+    fn the_deadlines_come_from_the_limits_they_were_given() {
+        // The seam tests use to see a deadline fire without waiting a minute.
+        let limits = Limits {
+            network_timeout: Duration::from_millis(1),
+            local_timeout: Duration::from_millis(2),
+            commit_timeout: Duration::from_millis(3),
             ..Default::default()
-        });
-        s.enqueue(net(1, 1, Some("h")));
-        s.enqueue(local(2, 2));
-        let launched = s.launchable();
-        let by_id = |id: u64| launched.iter().find(|l| l.job.0 == id).unwrap().timeout;
-        assert_eq!(by_id(1), Duration::from_secs(60));
-        assert_eq!(by_id(2), Duration::from_secs(5));
+        };
+        let ms = |action: Action| limits.deadline_for(&action).as_millis();
+        assert_eq!(ms(Action::Fetch { prune: false, tags: false }), 1);
+        assert_eq!(ms(Action::StashPop), 2);
+        assert_eq!(
+            ms(Action::Commit { message: "m".into(), stage_all: false, no_verify: false }),
+            3
+        );
     }
 
     #[test]

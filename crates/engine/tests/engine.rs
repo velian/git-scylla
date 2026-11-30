@@ -320,6 +320,47 @@ async fn a_job_that_will_not_finish_is_killed_by_its_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_local_job_past_its_own_deadline_is_killed_and_says_how_long_it_had() {
+    // A minute is generous, not unbounded: a hung local command still stops
+    // holding its repository. Shortened here so the test does not wait it out.
+    let tmp = tempfile::tempdir().unwrap();
+    let c = clones(tmp.path(), 1);
+    let engine = Engine::start(Config {
+        limits: Limits { local_timeout: Duration::from_millis(700), ..Default::default() },
+        ..config()
+    });
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![c.repos.clone()], false).await.unwrap().snapshots;
+
+    let stall = Action::Custom {
+        args: vec!["-c".into(), "alias.stall=!sh -c 'sleep 30'".into(), "stall".into()],
+        network: false,
+        mutating: true,
+    };
+    let p = Plan {
+        action: stall.clone(),
+        eligible: snaps.iter().map(|s| (s.id.clone(), stall.clone())).collect(),
+        skipped: vec![],
+        considered: snaps.len(),
+        warning: None,
+    };
+
+    let started = std::time::Instant::now();
+    let jobs = run(&h, p).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(jobs.len(), 1);
+    assert!(matches!(jobs[0].state, JobState::Failed { .. }), "{:?}", jobs[0].state);
+    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    assert!(
+        jobs[0].log.iter().any(|l| l.text.contains("timed out after 0.7s")),
+        "{:?}",
+        jobs[0].log
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_jobs_for_one_repository_never_run_at_once() {
     let tmp = tempfile::tempdir().unwrap();
     let c = clones(tmp.path(), 2);

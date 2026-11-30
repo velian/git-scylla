@@ -188,6 +188,31 @@ async fn hooks_run_by_default_and_no_verify_says_so_in_the_plan() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_hook_runs_for_a_while_is_not_killed_for_it() {
+    // The hook is the user's own code, often their test suite, and how long it
+    // takes is theirs to decide. Six seconds is past what every local job was
+    // once given, and far short of what a commit is given now.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 1);
+    let hook = root.join("r00/.git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 6\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![root.clone()], false).await.unwrap();
+
+    let jobs = run(&h, h.plan(commit("slow hooks", true), Selection::All).await.unwrap()).await;
+    assert_eq!(jobs[0].state, JobState::Ok, "{:?}", jobs[0].log);
+    assert_eq!(git(&root.join("r00"), &["log", "-1", "--pretty=%s"]), "slow hooks");
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn undoing_a_commit_keeps_the_work_and_stages_it() {
     // The difference from a pull's undo: soft, not hard. The user asked for
     // the commit to go away, not for the work in it to go away.

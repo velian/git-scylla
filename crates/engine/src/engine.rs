@@ -1078,7 +1078,7 @@ impl Actor {
 
             let internal = self.internal.clone();
             let env = self.config.extra_env.clone();
-            let timeout = launch.timeout;
+            let timeout = self.config.limits.deadline_for(&action);
             tokio::spawn(async move {
                 let outcome = run_job(&found.path, &action, timeout, &cancel, &env).await;
                 let _ =

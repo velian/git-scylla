@@ -112,7 +112,7 @@ subprocess wrapper, used by `runner`.
 | [`engine`](../src/engine.rs) | The actor: `Cmd` in, `Event` out, owns all mutable state |
 | [`plan`](../src/plan.rs) | Turns an `Action` template, a `Selection`, and a set of snapshots into a `PlanTemplate`; `resolve` finishes one into a `Plan`; also `undo` |
 | [`policy`](../src/policy.rs) | Pure eligibility rules and fetch backoff/quarantine — no I/O, no clock |
-| [`sched`](../src/sched.rs) | Admits queued jobs under global, per-host, and per-repo concurrency limits |
+| [`sched`](../src/sched.rs) | Admits queued jobs under global, per-host, and per-repo concurrency limits; `Limits::deadline_for` gives each action its deadline |
 | [`probe_traffic`](../src/probe_traffic.rs) | Decides which repositories are owed a probe, and debounces watcher-triggered ones |
 | [`runner`](../src/runner.rs) | Executes one job: an `Action`'s steps as git subprocesses, then reverse-order cleanup |
 | [`selection`](../src/selection.rs) | `Selection` — which repositories an action targets |
@@ -229,6 +229,16 @@ semaphore caps concurrent network jobs to the same remote. Permits are
 acquired global-first, host-second, and the global permit is released
 immediately if the host is saturated — the fixed order rules out deadlock
 between the two.
+
+Each step of a job has a deadline, chosen from its action by
+`Limits::deadline_for` when the actor spawns it. Network actions get a minute.
+A commit gets ten, because its hooks are the user's own code. Every other local
+action — checkout, reset, stash, branch, a local dev tag, a custom command not
+marked as network — gets a minute, because a checkout killed part-way leaves a
+half-updated worktree. The match is exhaustive, so a new action does not
+compile until someone has chosen its deadline. A step that runs past its
+deadline has its process group killed, and its transcript says how long it was
+given.
 
 `runner::run_job` turns an `Action` into an ordered list of steps and runs
 them one at a time. On the first failure, remaining steps are marked
