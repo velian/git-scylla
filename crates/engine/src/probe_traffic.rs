@@ -138,6 +138,13 @@ impl ProbeTraffic {
         self.last.remove(repo);
     }
 
+    /// How many probes are owed or in flight: an upper bound on how many can
+    /// start ahead of one asked for now. A repository with one in flight and
+    /// another owed counts twice, as it will be probed twice.
+    pub fn owed(&self) -> usize {
+        self.probing.len() + self.definite.len() + self.observed.len()
+    }
+
     /// Nothing owed and nothing in flight. The caller's shutdown gate.
     pub fn is_idle(&self) -> bool {
         self.probing.is_empty() && self.definite.is_empty() && self.observed.is_empty()

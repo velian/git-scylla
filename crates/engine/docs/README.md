@@ -239,9 +239,21 @@ repository the batch touched and plans from those answers alone. Each probe is
 numbered as it starts, and only one started after the request counts: a probe
 already in flight may have read the repository before it moved. The actor does
 not wait; it keeps the reply aside, as a scan keeps its pending set, and plans
-when the last answer arrives. A repository whose answer has not come back
-within the probe timeout — still running a job, or a `git status` that hangs —
-is skipped as `SnapshotStale`, and the plan returns without it.
+when the last answer arrives.
+
+The probe timeout is each probe's own, and it starts when the probe takes one
+of the probe slots (one per core), not when it was asked for: re-probing a
+large batch queues behind those slots, and a repository is not stale for
+having waited its turn. The engine holds every probe to that timeout whether
+or not the probe honours its deadline, and one that overruns it — a `git
+status` that hangs — answers with a timed-out snapshot, which reads no HEAD
+and is skipped as `SnapshotStale`. So the queue always drains, and the undo
+needs only a safety net: when asked, it counts the probes owed or in flight,
+any of which can be ahead of its own, and waits one probe timeout for each
+wave of them the slots can run, plus one. A repository still busy with a job
+cannot be probed until the job settles, and the undo does not wait the job
+out: if its re-probe has not answered within that same bound, it too is
+skipped as `SnapshotStale`, and the plan returns without it.
 
 ## Scheduling and running jobs
 

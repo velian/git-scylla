@@ -3,7 +3,7 @@
 use git_scylla_core::{
     Action, JobOrigin, JobState, PullMode, RepoId, RepoSnapshot, ResetMode, SkipReason,
 };
-use git_scylla_engine::{Config, Engine, EngineHandle, Event, Plan, Policy, Selection};
+use git_scylla_engine::{Config, Engine, EngineHandle, Event, Limits, Plan, Policy, Selection};
 use git_scylla_probe::{
     BoxFuture, GitCliProbe, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest,
 };
@@ -108,6 +108,31 @@ impl Probe for Held {
                 let _ = self.entered.send(());
                 let _ = self.release.acquire().await;
             }
+            self.inner.probe(req).await
+        })
+    }
+
+    fn refs<'a>(
+        &'a self,
+        repos: Vec<RefRequest>,
+        query: RefQuery,
+    ) -> BoxFuture<'a, Vec<Result<RefAnswer, RefError>>> {
+        self.inner.refs(repos, query)
+    }
+}
+
+/// A real probe that, once told to, takes `delay` longer than `git status`
+/// does: a repository large enough that reading it is slow, but not too slow.
+struct Slow {
+    inner: GitCliProbe,
+    delay: Mutex<Duration>,
+}
+
+impl Probe for Slow {
+    fn probe<'a>(&'a self, req: ProbeRequest) -> BoxFuture<'a, RepoSnapshot> {
+        Box::pin(async move {
+            let delay = *self.delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
             self.inner.probe(req).await
         })
     }
@@ -322,6 +347,55 @@ async fn a_repository_whose_reprobe_does_not_come_back_is_skipped_as_stale() {
     );
 
     probe.release();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reprobes_that_queue_for_a_probe_slot_are_each_given_their_own_timeout() {
+    // One probe at a time, and each takes two thirds of the probe timeout:
+    // every one finishes well within its own, but the four together take
+    // more than twice as long as any one is allowed.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = world(tmp.path(), 4);
+    let probe =
+        Arc::new(Slow { inner: GitCliProbe::hermetic(), delay: Mutex::new(Duration::ZERO) });
+    let timeout = Duration::from_secs(3);
+    let config = Config {
+        probe_timeout: timeout,
+        limits: Limits { local: 1, ..Limits::default() },
+        ..config()
+    };
+    let engine = Engine::with_probe(config, probe.clone());
+    let h = engine.handle();
+    h.scan_to_completion(vec![repos.clone()], false).await.unwrap();
+    let batch = pull_all(&h).await;
+    settle(&h).await;
+
+    *probe.delay.lock().unwrap() = Duration::from_secs(2);
+    let plan = h.plan_undo(batch).await.unwrap();
+    assert!(plan.skipped.is_empty(), "{:?}", reasons(&plan));
+    assert_eq!(plan.eligible.len(), 4);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reprobe_that_overruns_its_own_timeout_is_skipped_as_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = world(tmp.path(), 1);
+    let probe =
+        Arc::new(Slow { inner: GitCliProbe::hermetic(), delay: Mutex::new(Duration::ZERO) });
+    let timeout = Duration::from_secs(1);
+    let engine = Engine::with_probe(Config { probe_timeout: timeout, ..config() }, probe.clone());
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    let batch = pull_all(&h).await;
+    settle(&h).await;
+
+    // Half as long again as it is allowed: what it read, it read too late.
+    *probe.delay.lock().unwrap() = timeout * 3 / 2;
+    let plan = h.plan_undo(batch).await.unwrap();
+    assert!(plan.eligible.is_empty(), "{:?}", plan.eligible);
+    assert_eq!(plan.skipped, vec![(snaps[0].id.clone(), SkipReason::SnapshotStale)]);
     engine.shutdown().await;
 }
 

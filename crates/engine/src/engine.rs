@@ -142,8 +142,8 @@ pub enum ScanStatus {
 
 /// What spawned work reports back to the actor. A probe's answer carries the
 /// number it was started under, so an undo can tell one started after it was
-/// asked for from one already in flight; an undo that has waited a probe
-/// timeout for its re-probes is told so, and plans with what it has.
+/// asked for from one already in flight; an undo that has waited as long as
+/// its re-probes could take is told so, and plans with what it has.
 enum Internal {
     Found { scan: Option<ScanId>, found: RepoFound },
     WalkFinished { scan: Option<ScanId>, errors: Vec<DiscoveryError>, looked: Looked },
@@ -912,7 +912,7 @@ impl Actor {
     }
 
     /// Ask for a re-probe of every repository `batch` touched, and plan the
-    /// undo once each has answered or a probe timeout has passed.
+    /// undo once each has answered or [`Self::undo_bound`] has passed.
     ///
     /// The reply waits; the actor does not. The answers arrive as ordinary
     /// probes, so everything else carries on being served in the meantime.
@@ -940,11 +940,29 @@ impl Actor {
             self.finish_undo(id);
             return;
         }
-        let (internal, timeout) = (self.internal.clone(), self.config.probe_timeout);
+        let (internal, bound) = (self.internal.clone(), self.undo_bound());
         tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
+            tokio::time::sleep(bound).await;
             let _ = internal.send(Internal::UndoExpired(id)).await;
         });
+    }
+
+    /// How long an undo waits for its re-probes before planning without the
+    /// ones still missing: a safety net, not the probe timeout.
+    ///
+    /// Each probe's own timeout starts only once it holds one of the probe
+    /// slots, so the time a re-probe takes to come back is its place in the
+    /// queue plus its own timeout. Every probe owed or in flight when the
+    /// undo is asked for can be ahead of this undo's, and none holds a slot
+    /// for longer than a probe timeout, so they drain in that many waves of
+    /// one timeout each; one wave more covers a re-probe that had to wait for
+    /// its repository's previous probe to finish. A repository whose re-probe
+    /// cannot even start because a job holds it is given no more than this:
+    /// the plan does not wait out a job.
+    fn undo_bound(&self) -> Duration {
+        let slots = self.config.limits.local.max(1);
+        let waves = self.traffic.owed().div_ceil(slots) + 1;
+        self.config.probe_timeout.saturating_mul(u32::try_from(waves).unwrap_or(u32::MAX))
     }
 
     /// Plan undo `id` from the snapshots probed since it was asked for. A
@@ -1330,8 +1348,20 @@ impl Actor {
         self.next_probe += 1;
         tokio::spawn(async move {
             let _permit = slots.acquire().await.expect("probe semaphore");
-            let snap =
-                probe.probe(ProbeRequest { found, deadline: Instant::now() + timeout }).await;
+            // The timeout runs from here, not from the request: a probe
+            // waiting for a slot has not started. The probe is told its
+            // deadline, and is also held to it, so no probe holds a slot for
+            // longer than one timeout whether or not it honours the deadline.
+            let deadline = Instant::now() + timeout;
+            let (id, kind) = (found.id.clone(), found.kind.clone());
+            let snap = tokio::time::timeout_at(
+                deadline.into(),
+                probe.probe(ProbeRequest { found, deadline }),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                RepoSnapshot::failed(id, kind, SystemTime::now(), ProbeOutcome::Timeout)
+            });
             let _ = internal.send(Internal::Probed { snap: Box::new(snap), started }).await;
         });
     }

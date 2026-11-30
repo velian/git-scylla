@@ -407,7 +407,9 @@ pub fn undo(
             skipped.push((repo, SkipReason::NotUndoable("no recorded commit to return to".into())));
             continue;
         };
-        let Some(snap) = by_id.get(&job.repo) else {
+        // A probe that failed or ran out of time read no HEAD, so it cannot
+        // say whether HEAD moved: it says nothing, which is staleness.
+        let Some(snap) = by_id.get(&job.repo).filter(|s| s.is_trustworthy()) else {
             skipped.push((repo, SkipReason::SnapshotStale));
             continue;
         };
