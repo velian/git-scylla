@@ -1110,12 +1110,20 @@ impl Actor {
                     .iter_mut()
                     .filter_map(|(id, run)| run.pending.remove(&snap.id).then_some(*id))
                     .collect();
-                self.from_cache.remove(&snap.id);
-                snap.fetch = carried_health(self.snapshots.get(&snap.id), snap.fetch);
-                snap.watched = self.watched.contains(&snap.id);
-                self.snapshots.insert(snap.id.clone(), snap.clone());
-                self.cache_dirty = true;
-                self.emit(Event::ReposUpserted(vec![snap]));
+                // A probe can still be running when its repository is reported
+                // gone: deleting a directory touches the worktree, which asks
+                // for a re-probe, before the git directory goes. Its answer is
+                // about a repository the engine no longer holds, and storing it
+                // would put back a row that every job would fail on. A scan
+                // waiting on it has still had its answer, so it may settle.
+                if self.found.contains_key(&snap.id) {
+                    self.from_cache.remove(&snap.id);
+                    snap.fetch = carried_health(self.snapshots.get(&snap.id), snap.fetch);
+                    snap.watched = self.watched.contains(&snap.id);
+                    self.snapshots.insert(snap.id.clone(), snap.clone());
+                    self.cache_dirty = true;
+                    self.emit(Event::ReposUpserted(vec![snap]));
+                }
                 for scan in waiting {
                     self.emit_scan_progress(scan);
                 }

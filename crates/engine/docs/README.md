@@ -234,6 +234,11 @@ asked) always proceeds; `Observed` (a filesystem watcher event) is debounced
 to at most one probe per repository per interval. A repository already
 running a job is never re-probed underneath it.
 
+A probe's answer is stored only for a repository the engine still holds. One
+reported gone while its probe was running stays gone: the answer still counts
+towards any scan that was waiting on it, but it is not stored, not announced,
+and does not mark the startup cache for a write.
+
 ## Fetch scheduling
 
 Background fetches are paced by `FetchHealth`, carried on each

@@ -5,10 +5,15 @@
               whole of each test, which is exactly as long as it must be held"
 )]
 
-use git_scylla_core::ProbeOutcome;
-use git_scylla_engine::{Config, Engine, Policy};
+use git_scylla_core::{ProbeOutcome, RepoId, RepoSnapshot};
+use git_scylla_engine::{Config, Engine, Event, Policy};
+use git_scylla_probe::{
+    BoxFuture, GitCliProbe, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest,
+};
 use git_scylla_testkit::{git, hermetic_env};
+use git_scylla_watch::Invalidation;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 static STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -200,6 +205,87 @@ async fn what_is_cached_is_what_was_probed() {
     let dirty = cache.repos.iter().find(|s| s.id.name() == "r00").unwrap();
     assert_eq!(dirty.work.untracked, 1, "the cache kept the facts, not just the paths");
     assert!(cache.repos.iter().all(|s| s.outcome == ProbeOutcome::Ok));
+}
+
+/// A probe that holds one repository's probes until the test lets them go.
+struct Held {
+    inner: GitCliProbe,
+    repo: RepoId,
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl Probe for Held {
+    fn probe<'a>(&'a self, req: ProbeRequest) -> BoxFuture<'a, RepoSnapshot> {
+        Box::pin(async move {
+            if req.found.id == self.repo {
+                let _ = self.entered.send(());
+                self.release.acquire().await.unwrap().forget();
+            }
+            self.inner.probe(req).await
+        })
+    }
+
+    fn refs<'a>(
+        &'a self,
+        repos: Vec<RefRequest>,
+        query: RefQuery,
+    ) -> BoxFuture<'a, Vec<Result<RefAnswer, RefError>>> {
+        self.inner.refs(repos, query)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_answer_for_a_removed_repository_does_not_rewrite_the_cache() {
+    // The answer is dropped, so there is nothing new to write: the removal
+    // already wrote the cache without it.
+    let state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 2);
+    let roots = vec![root.clone()];
+    let doomed = RepoId::from_canonical(root.join("r00"));
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(1));
+    let probe = Arc::new(Held {
+        inner: GitCliProbe::hermetic(),
+        repo: doomed.clone(),
+        entered: entered_tx,
+        release: Arc::clone(&release),
+    });
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+    assert_eq!(h.scan_to_completion(roots.clone(), false).await.unwrap().snapshots.len(), 2);
+    entered.recv().await.unwrap();
+
+    // A re-probe in flight when the repository goes.
+    h.refresh_repo(doomed.clone()).await.unwrap();
+    entered.recv().await.unwrap();
+    let mut events = h.subscribe();
+    std::fs::remove_dir_all(doomed.path()).unwrap();
+    h.invalidate(Invalidation::Gone(vec![doomed.clone()])).await.unwrap();
+    while !matches!(events.recv().await.unwrap(), Event::ReposRemoved(_)) {}
+
+    // Wait for the removal to be written, then take the file away: anything
+    // that writes it again from here on had something it thought was new.
+    let written = tokio::time::timeout(Duration::from_secs(10), async {
+        while git_scylla_store::Cache::load_for(&roots).is_none_or(|c| c.repos.len() != 1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(written.is_ok(), "the removal was never written to the cache");
+    std::fs::remove_file(state.path().join("cache.json")).unwrap();
+
+    release.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = h.snapshot().await.unwrap();
+    // Shutting down writes the cache if, and only if, something marked it.
+    engine.shutdown().await;
+
+    assert!(
+        !state.path().join("cache.json").exists(),
+        "the dropped answer marked the cache as needing a write"
+    );
 }
 
 fn names(snaps: &[git_scylla_core::RepoSnapshot]) -> Vec<String> {

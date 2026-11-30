@@ -99,6 +99,51 @@ fn counting() -> (Arc<Counting>, Counts, Arc<AtomicUsize>) {
     (probe, per_repo, total)
 }
 
+/// A probe that holds one repository's probes until the test lets them go, so
+/// a probe can be put in flight and kept there while something else happens.
+struct Held {
+    inner: GitCliProbe,
+    repo: RepoId,
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl Probe for Held {
+    fn probe<'a>(&'a self, req: ProbeRequest) -> BoxFuture<'a, RepoSnapshot> {
+        Box::pin(async move {
+            if req.found.id == self.repo {
+                let _ = self.entered.send(());
+                self.release.acquire().await.unwrap().forget();
+            }
+            self.inner.probe(req).await
+        })
+    }
+
+    fn refs<'a>(
+        &'a self,
+        repos: Vec<RefRequest>,
+        query: RefQuery,
+    ) -> BoxFuture<'a, Vec<Result<RefAnswer, RefError>>> {
+        self.inner.refs(repos, query)
+    }
+}
+
+/// A [`Held`] probe for `repo`, the receiver that hears each probe of it
+/// start, and the semaphore whose permits let one finish apiece.
+fn held(
+    repo: RepoId,
+) -> (Arc<Held>, tokio::sync::mpsc::UnboundedReceiver<()>, Arc<tokio::sync::Semaphore>) {
+    let (entered, entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let probe = Arc::new(Held {
+        inner: GitCliProbe::hermetic(),
+        repo,
+        entered,
+        release: Arc::clone(&release),
+    });
+    (probe, entered_rx, release)
+}
+
 async fn settle(h: &EngineHandle) {
     // The engine is asynchronous by design: an invalidation and the probe it
     // causes are two events, in that order.
@@ -245,6 +290,101 @@ async fn a_repository_that_went_away_leaves_the_grid() {
     let after = h.snapshot().await.unwrap();
     assert_eq!(after.len(), 1);
     assert!(!after.iter().any(|s| s.id == doomed));
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_in_flight_when_a_repository_goes_does_not_bring_it_back() {
+    // Deleting a repository's directory deletes its worktree first, and the
+    // watcher reports those deletions as a change to re-probe before the git
+    // directory goes and it can report the repository gone. The probe that
+    // started is still running when the removal lands. Its answer is about a
+    // repository the engine no longer holds, and a row put back from it is one
+    // every action would fail on.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 2);
+    let doomed = RepoId::from_canonical(repos.join("r00"));
+    let (probe, mut entered, release) = held(doomed.clone());
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+
+    // The scan's own probe of it is let through.
+    release.add_permits(1);
+    assert_eq!(h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots.len(), 2);
+    entered.recv().await.unwrap();
+
+    h.refresh_repo(doomed.clone()).await.unwrap();
+    entered.recv().await.unwrap();
+
+    let mut events = h.subscribe();
+    std::fs::remove_dir_all(doomed.path()).unwrap();
+    h.invalidate(Invalidation::Gone(vec![doomed.clone()])).await.unwrap();
+    loop {
+        if let Event::ReposRemoved(ids) = events.recv().await.unwrap() {
+            assert_eq!(ids, vec![doomed.clone()]);
+            break;
+        }
+    }
+
+    release.add_permits(1);
+    settle(&h).await;
+
+    let after = h.snapshot().await.unwrap();
+    assert!(!after.iter().any(|s| s.id == doomed), "the removed repository came back");
+    assert_eq!(after.len(), 1);
+    while let Ok(event) = events.try_recv() {
+        if let Event::ReposUpserted(snaps) = event {
+            assert!(
+                !snaps.iter().any(|s| s.id == doomed),
+                "a row was announced for a repository after its removal"
+            );
+        }
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_waiting_on_a_repository_that_goes_still_finishes() {
+    // The probe's answer is dropped, but a scan was counting on it. Dropping
+    // the scan's wait along with it would leave the scan running for ever.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 2);
+    let doomed = RepoId::from_canonical(repos.join("r00"));
+    let (probe, mut entered, release) = held(doomed.clone());
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+
+    let mut events = h.subscribe();
+    let scan = h.start_scan(vec![repos.clone()], false).await.unwrap();
+    entered.recv().await.unwrap();
+
+    // Everything else has answered, so the held probe is the scan's last.
+    let (mut removed, mut others) = (false, false);
+    std::fs::remove_dir_all(doomed.path()).unwrap();
+    h.invalidate(Invalidation::Gone(vec![doomed.clone()])).await.unwrap();
+    while !(removed && others) {
+        match events.recv().await.unwrap() {
+            Event::ReposRemoved(_) => removed = true,
+            Event::ReposUpserted(snaps) if snaps.iter().any(|s| s.id != doomed) => others = true,
+            _ => {}
+        }
+    }
+    release.add_permits(1);
+
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::ScanDone { scan: id, .. } = events.recv().await.unwrap() {
+                if id == scan {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "the scan never finished");
+
+    let after = h.snapshot().await.unwrap();
+    assert_eq!(after.iter().map(|s| s.id.name()).collect::<Vec<_>>(), vec!["r01"]);
     engine.shutdown().await;
 }
 
