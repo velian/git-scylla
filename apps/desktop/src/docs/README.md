@@ -67,8 +67,12 @@ flowchart TD
 
 `useScan` and `jobs.ts` each split into a pure fold and a thin hook. The fold
 takes the current state and one tick of `UiEvent[]` and returns the next
-state; the hook wraps it in `useState` and owns the one piece of I/O the fold
-cannot do — re-reading a snapshot after a lagged channel.
+state; the hook wraps it in `useState` and owns the I/O the fold cannot do:
+asking the engine again after a lagged channel. `useScan` re-reads the
+snapshot. For the drawer, `App.tsx` asks `batch_status` of every batch
+`jobs.unsettled` still shows running, and folds each answer in with
+`jobs.settle`, since a dropped `BatchDone` would otherwise leave its batch
+running for ever.
 
 A single listener in `App.tsx` receives every event tick and hands it to both
 folds:

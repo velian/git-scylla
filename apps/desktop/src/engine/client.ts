@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Action,
   BatchId,
+  BatchStatusView,
   BridgeError,
   Config,
   CustomCommand,
@@ -56,6 +57,8 @@ export const engine = {
   planUndo: (id: BatchId): Promise<PlanSheet> => invoke("plan_undo", { id }),
 
   startUndo: (id: BatchId, plan: Plan): Promise<BatchId> => invoke("start_undo", { id, plan }),
+
+  batchStatus: (id: BatchId): Promise<BatchStatusView> => invoke("batch_status", { id }),
 
   jobLog: (id: JobId): Promise<LogLine[]> => invoke("job_log", { id }),
 

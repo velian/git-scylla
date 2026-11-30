@@ -7,6 +7,7 @@ export type { AheadBehind } from "./AheadBehind";
 export type { Badge } from "./Badge";
 export type { Batch } from "./Batch";
 export type { BatchId } from "./BatchId";
+export type { BatchStatusView } from "./BatchStatusView";
 export type { BatchSummary } from "./BatchSummary";
 export type { BridgeError } from "./BridgeError";
 export type { Bump } from "./Bump";

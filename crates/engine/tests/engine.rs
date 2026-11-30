@@ -3,13 +3,18 @@
 //! Everything here uses local bare repositories as remotes, so the whole suite
 //! runs with no network
 
-use git_scylla_core::{Action, JobOrigin, JobState, PullMode, RepoId, SkipReason};
+use git_scylla_core::{Action, BatchId, JobOrigin, JobState, PullMode, RepoId, SkipReason};
+use git_scylla_discovery::DiscoveryError;
 use git_scylla_engine::sched::Limits;
-use git_scylla_engine::{plan, Config, Engine, EngineHandle, Event, Plan, Policy, Selection};
+use git_scylla_engine::{
+    plan, BatchStatus, Config, Engine, EngineHandle, Event, Plan, Policy, ScanId, ScanStatus,
+    Selection, EVENT_BACKLOG,
+};
 use git_scylla_testkit::{git, hermetic_env};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::sync::broadcast::error::TryRecvError;
 
 struct Cloned {
     dir: PathBuf,
@@ -968,5 +973,149 @@ async fn the_event_stream_alone_is_enough_to_build_the_drawer() {
     let states: Vec<&JobState> = rows.values().map(|(_, s)| s).collect();
     assert_eq!(states.iter().filter(|s| ***s == JobState::Ok).count(), s.ok);
     assert_eq!(states.iter().filter(|s| matches!(s, JobState::Skipped { .. })).count(), s.skipped);
+    engine.shutdown().await;
+}
+
+/// A plan that skips `n` repositories: a batch that finishes the moment it
+/// starts, after one event per row, with no repository on disk.
+fn skipping(n: usize) -> Plan {
+    Plan {
+        action: Action::Fetch { prune: false, tags: false },
+        eligible: Vec::new(),
+        skipped: (0..n)
+            .map(|i| (RepoId::from_canonical(format!("/nowhere/r{i}")), SkipReason::NoRemote))
+            .collect(),
+        considered: n,
+        warning: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_that_falls_behind_can_still_learn_a_batch_finished() {
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let mut events = h.subscribe();
+    let batch = h.start_batch(skipping(1), JobOrigin::User).await.unwrap();
+    h.start_batch(skipping(EVENT_BACKLOG + 1), JobOrigin::User).await.unwrap();
+
+    // Everything there is to read, read: the batch's own event is not in it.
+    let mut lagged = false;
+    loop {
+        match events.try_recv() {
+            Ok(Event::BatchDone { id, .. }) => assert_ne!(id, batch, "the event survived"),
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(_)) => lagged = true,
+            Err(_) => break,
+        }
+    }
+    assert!(lagged, "the subscriber was never told it had fallen behind");
+
+    match h.batch_status(batch).await.unwrap() {
+        BatchStatus::Finished(summary) => {
+            assert_eq!((summary.skipped, summary.pending), (1, 0));
+        }
+        other => panic!("expected the batch finished, got {other:?}"),
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_a_job_still_running_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = clones(tmp.path(), 1);
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![c.repos.clone()], false).await.unwrap().snapshots;
+
+    let stall = Action::Custom {
+        args: vec!["-c".into(), "alias.stall=!sh -c 'sleep 30'".into(), "stall".into()],
+        network: false,
+        mutating: false,
+    };
+    let p = Plan {
+        action: stall.clone(),
+        eligible: vec![(snaps[0].id.clone(), stall)],
+        skipped: vec![],
+        considered: 1,
+        warning: None,
+    };
+    let batch = h.start_batch(p, JobOrigin::User).await.unwrap();
+    assert_eq!(h.batch_status(batch).await.unwrap(), BatchStatus::Running);
+
+    h.cancel_batch(batch).await.unwrap();
+    let finished = async {
+        loop {
+            if let BatchStatus::Finished(summary) = h.batch_status(batch).await.unwrap() {
+                return summary;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let summary = tokio::time::timeout(Duration::from_secs(10), finished).await.unwrap();
+    assert_eq!((summary.cancelled, summary.pending), (1, 0));
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_or_scan_never_started_is_unknown() {
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    assert_eq!(h.batch_status(BatchId(99)).await.unwrap(), BatchStatus::Unknown);
+    assert_eq!(h.scan_status(ScanId(99)).await.unwrap(), ScanStatus::Unknown);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_can_be_asked_whether_it_has_settled() {
+    use git_scylla_probe::{
+        BoxFuture, GitCliProbe, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    /// A probe that answers only once the test lets it, so the scan waiting
+    /// on it is running for as long as the test needs it to be.
+    struct Gated {
+        inner: GitCliProbe,
+        gate: Arc<Semaphore>,
+    }
+    impl Probe for Gated {
+        fn probe<'a>(&'a self, req: ProbeRequest) -> BoxFuture<'a, git_scylla_core::RepoSnapshot> {
+            Box::pin(async move {
+                let _permit = self.gate.acquire().await.unwrap();
+                self.inner.probe(req).await
+            })
+        }
+
+        fn refs<'a>(
+            &'a self,
+            repos: Vec<RefRequest>,
+            query: RefQuery,
+        ) -> BoxFuture<'a, Vec<Result<RefAnswer, RefError>>> {
+            self.inner.refs(repos, query)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let c = clones(tmp.path(), 1);
+    let gate = Arc::new(Semaphore::new(0));
+    let probe = Arc::new(Gated { inner: GitCliProbe::hermetic(), gate: Arc::clone(&gate) });
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+
+    let id = h.start_scan(vec![c.repos.clone(), PathBuf::from("/nope/nope")], false).await.unwrap();
+    assert_eq!(h.scan_status(id).await.unwrap(), ScanStatus::Running);
+
+    gate.add_permits(1);
+    let settled = async {
+        loop {
+            if let ScanStatus::Settled(errors) = h.scan_status(id).await.unwrap() {
+                return errors;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let errors = tokio::time::timeout(Duration::from_secs(10), settled).await.unwrap();
+    assert_eq!(errors, vec![DiscoveryError::UnusableRoot(PathBuf::from("/nope/nope"))]);
     engine.shutdown().await;
 }

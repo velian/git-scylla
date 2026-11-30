@@ -30,6 +30,15 @@ const CACHE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How many events a subscriber can fall behind by before it starts losing
+/// them, oldest first, and is told so with `RecvError::Lagged`.
+pub const EVENT_BACKLOG: usize = 4096;
+
+/// How many settled scans the engine remembers the outcome of. Enough for a
+/// caller that lost a `ScanDone` to ask about its own scan, which settled
+/// moments ago; not a history anyone reads.
+const SCAN_HISTORY: usize = 16;
+
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -59,6 +68,8 @@ pub enum Cmd {
     Select { sel: Selection, reply: oneshot::Sender<Vec<RepoId>> },
     JobLog { id: JobId, reply: oneshot::Sender<Vec<LogLine>> },
     Jobs { batch: BatchId, reply: oneshot::Sender<Vec<Job>> },
+    BatchStatus { id: BatchId, reply: oneshot::Sender<BatchStatus> },
+    ScanStatus { id: ScanId, reply: oneshot::Sender<ScanStatus> },
     PlanUndo { batch: BatchId, reply: oneshot::Sender<Plan> },
     StartUndo { batch: BatchId, plan: Plan, reply: oneshot::Sender<BatchId> },
     BackgroundJobs { reply: oneshot::Sender<Vec<Job>> },
@@ -99,6 +110,34 @@ pub enum Event {
     /// `Network::Down`, automatic fetching is held.
     NetworkChanged(Network),
     Lagged,
+}
+
+/// Where a batch stands, asked of the engine rather than learned from events.
+///
+/// For a caller that has been told events were dropped: the `BatchDone` it was
+/// waiting for may have been one of them, and waiting on would be for ever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchStatus {
+    /// Some of its jobs are still queued or running.
+    Running,
+    /// Every job has finished, and this is how the batch turned out — the
+    /// same summary its `BatchDone` carried.
+    Finished(BatchSummary),
+    /// The engine never started this batch, or no longer keeps it.
+    Unknown,
+}
+
+/// Where a scan stands, asked of the engine rather than learned from events.
+/// The counterpart of [`BatchStatus`] for a lost `ScanDone`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStatus {
+    /// Still walking, or still waiting on a probe.
+    Running,
+    /// Settled, with the discovery errors its `ScanDone` carried.
+    Settled(Vec<DiscoveryError>),
+    /// The engine never started this scan, or settled so many since that it
+    /// no longer remembers it.
+    Unknown,
 }
 
 enum Internal {
@@ -263,6 +302,19 @@ impl EngineHandle {
         self.ask(|reply| Cmd::BackgroundJobs { reply }).await
     }
 
+    /// Whether `id` has finished, and if so how it turned out. Needs no event
+    /// to have been seen, so it is the answer for a subscriber that lagged.
+    pub async fn batch_status(&self, id: BatchId) -> Result<BatchStatus, Gone> {
+        self.ask(|reply| Cmd::BatchStatus { id, reply }).await
+    }
+
+    /// Whether `id` has settled, and if so with which discovery errors. Needs
+    /// no event to have been seen, so it is the answer for a subscriber that
+    /// lagged.
+    pub async fn scan_status(&self, id: ScanId) -> Result<ScanStatus, Gone> {
+        self.ask(|reply| Cmd::ScanStatus { id, reply }).await
+    }
+
     pub async fn scan_to_completion(
         &self,
         roots: Vec<PathBuf>,
@@ -270,15 +322,34 @@ impl EngineHandle {
     ) -> Result<ScanOutcome, Gone> {
         let mut events = self.subscribe();
         let id = self.start_scan(roots, nested).await?;
-        let errors = loop {
+        let errors = self.until_settled(id, &mut events).await?;
+        Ok(ScanOutcome { snapshots: self.snapshot().await?, errors })
+    }
+
+    /// Wait for scan `id` to settle, on a subscription taken before it started.
+    ///
+    /// Told that events were dropped, it asks rather than waiting on: the
+    /// `ScanDone` may have been one of them. A scan still running when asked
+    /// settles later than the answer, so its event is still ahead.
+    async fn until_settled(
+        &self,
+        id: ScanId,
+        events: &mut broadcast::Receiver<Event>,
+    ) -> Result<Vec<DiscoveryError>, Gone> {
+        loop {
             match events.recv().await {
-                Ok(Event::ScanDone { scan, errors }) if scan == id => break errors,
+                Ok(Event::ScanDone { scan, errors }) if scan == id => return Ok(errors),
                 Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => match self.scan_status(id).await? {
+                    ScanStatus::Running => continue,
+                    ScanStatus::Settled(errors) => return Ok(errors),
+                    // Settled so long ago that its errors are forgotten. It
+                    // has settled all the same, and that is what was asked.
+                    ScanStatus::Unknown => return Ok(Vec::new()),
+                },
                 Err(broadcast::error::RecvError::Closed) => return Err(Gone),
             }
-        };
-        Ok(ScanOutcome { snapshots: self.snapshot().await?, errors })
+        }
     }
 }
 
@@ -300,7 +371,7 @@ impl Engine {
 
     pub fn with_probe(config: Config, probe: Arc<dyn Probe>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
-        let (event_tx, _) = broadcast::channel(4096);
+        let (event_tx, _) = broadcast::channel(EVENT_BACKLOG);
         let handle = EngineHandle { cmd: cmd_tx, events: event_tx.clone() };
         let (actor, internal_rx) = Actor::new(config, probe, event_tx);
         let task = tokio::spawn(actor.run(cmd_rx, internal_rx));
@@ -380,6 +451,8 @@ struct Actor {
     jobs: HashMap<JobId, Job>,
     batches: HashMap<BatchId, BatchRun>,
     scans: HashMap<ScanId, ScanRun>,
+    /// The most recent settled scans and their errors, oldest first.
+    settled_scans: VecDeque<(ScanId, Vec<DiscoveryError>)>,
 
     sched: Scheduler,
     held: HashMap<JobId, Permits>,
@@ -428,6 +501,7 @@ impl Actor {
             jobs: HashMap::new(),
             batches: HashMap::new(),
             scans: HashMap::new(),
+            settled_scans: VecDeque::new(),
             sched,
             held: HashMap::new(),
             stopping: CancellationToken::new(),
@@ -673,6 +747,29 @@ impl Actor {
                     .filter_map(|id| self.jobs.get(id).cloned())
                     .collect();
                 let _ = reply.send(jobs);
+            }
+
+            Cmd::BatchStatus { id, reply } => {
+                let status = match self.batches.get(&id) {
+                    None => BatchStatus::Unknown,
+                    Some(run) if run.outstanding > 0 => BatchStatus::Running,
+                    Some(run) => BatchStatus::Finished(self.summary(run)),
+                };
+                let _ = reply.send(status);
+            }
+
+            Cmd::ScanStatus { id, reply } => {
+                let status = if self.scans.contains_key(&id) {
+                    ScanStatus::Running
+                } else {
+                    self.settled_scans
+                        .iter()
+                        .find(|(scan, _)| *scan == id)
+                        .map_or(ScanStatus::Unknown, |(_, errors)| {
+                            ScanStatus::Settled(errors.clone())
+                        })
+                };
+                let _ = reply.send(status);
             }
 
             Cmd::Jobs { batch, reply } => {
@@ -1250,10 +1347,17 @@ impl Actor {
     fn finish_batch(&mut self, id: BatchId) {
         let Some(run) = self.batches.get_mut(&id) else { return };
         run.batch.finished_at = Some(SystemTime::now());
-        let duration = run.batch.duration().unwrap_or_default();
-        let jobs: Vec<&Job> = run.batch.jobs.iter().filter_map(|j| self.jobs.get(j)).collect();
-        let summary = BatchSummary::of(jobs, duration);
+        let Some(run) = self.batches.get(&id) else { return };
+        let summary = self.summary(run);
         self.emit(Event::BatchDone { id, summary });
+    }
+
+    /// How a batch turned out so far. The one place a summary is worked out,
+    /// so a batch asked about agrees with the `BatchDone` it announced.
+    fn summary(&self, run: &BatchRun) -> BatchSummary {
+        let duration = run.batch.duration().unwrap_or_default();
+        let jobs = run.batch.jobs.iter().filter_map(|j| self.jobs.get(j));
+        BatchSummary::of(jobs, duration)
     }
 
     fn set_job_state(&mut self, id: JobId, state: JobState) {
@@ -1297,6 +1401,10 @@ impl Actor {
             }
             let errors = run.errors;
             self.scan_settled = true;
+            self.settled_scans.push_back((id, errors.clone()));
+            if self.settled_scans.len() > SCAN_HISTORY {
+                self.settled_scans.pop_front();
+            }
             self.emit(Event::ScanDone { scan: id, errors });
         }
     }
@@ -1379,4 +1487,47 @@ fn first_error(job: &Job) -> &str {
         .find(|l| l.stream == Stream::Stderr && !l.text.trim().is_empty())
         .map(|l| l.text.as_str())
         .unwrap_or("the fetch failed with no output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git_scylla_core::SkipReason;
+
+    /// A plan that skips `n` repositories: a batch that finishes the moment it
+    /// starts, after one event per row, with no repository on disk.
+    fn skipping(n: usize) -> Plan {
+        Plan {
+            action: Action::Fetch { prune: false, tags: false },
+            eligible: Vec::new(),
+            skipped: (0..n)
+                .map(|i| (RepoId::from_canonical(format!("/nowhere/r{i}")), SkipReason::NoRemote))
+                .collect(),
+            considered: n,
+            warning: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_whose_settling_was_missed_still_completes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Engine::start(Config::default());
+        let h = engine.handle();
+        let mut events = h.subscribe();
+        let id = h.start_scan(vec![tmp.path().to_path_buf()], false).await.unwrap();
+        while h.scan_status(id).await.unwrap() == ScanStatus::Running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // More events than the channel holds, all after the scan's `ScanDone`,
+        // so a subscriber that has not read yet loses it.
+        h.start_batch(skipping(EVENT_BACKLOG + 1), JobOrigin::User).await.unwrap();
+
+        let waited = h.until_settled(id, &mut events);
+        let errors = tokio::time::timeout(Duration::from_secs(10), waited)
+            .await
+            .expect("the wait never learned that the scan had settled")
+            .unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        engine.shutdown().await;
+    }
 }

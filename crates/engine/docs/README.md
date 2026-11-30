@@ -53,6 +53,23 @@ state at quit behind.
 Dropping an `Engine` stops nothing: the actor runs until one of the two is
 called.
 
+### Dropped events
+
+The channel holds `EVENT_BACKLOG` events per subscriber. One that falls
+further behind loses the oldest and is told so with `RecvError::Lagged`, and
+the event it was waiting for may have been among them. So anything that waits
+for one particular event can also ask: `batch_status` says whether a batch is
+running or finished, with the same summary its `BatchDone` carried, and
+`scan_status` says whether a scan is running or settled, with its discovery
+errors. Neither needs any event to have been seen. A waiter told it lagged
+asks, and if the answer is still "running" it waits on: the event it wants
+comes after the answer, so it is still ahead in the channel.
+
+`scan_to_completion` and the CLI's wait for a batch both work this way. A scan
+is remembered for the last few that settled, and a batch for as long as the
+engine keeps it; past that the answer is `Unknown`, which says nothing about
+how it turned out.
+
 Every job's cancellation token is a child of one the actor holds for shutting
 down, a background fetch's as much as a batch's. Cancelling a batch cancels
 its own token; shutting down cancels the parent.

@@ -9,7 +9,10 @@ pub mod runner;
 pub mod sched;
 pub mod selection;
 
-pub use engine::{CacheMode, Cmd, Config, Engine, EngineHandle, Event, Gone, ScanId, ScanOutcome};
+pub use engine::{
+    BatchStatus, CacheMode, Cmd, Config, Engine, EngineHandle, Event, Gone, ScanId, ScanOutcome,
+    ScanStatus, EVENT_BACKLOG,
+};
 pub use plan::{
     plan, resolve, undo, ActionVariant, ConfirmGuard, Plan, PlanRow, PlanTemplate, PlanVariant,
     PlanView, RefAnswers, SkipGroup,

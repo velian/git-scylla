@@ -29,6 +29,7 @@ macro_rules! command_handler {
             $crate::commands::cancel_batch,
             $crate::commands::plan_undo,
             $crate::commands::start_undo,
+            $crate::commands::batch_status,
             $crate::commands::job_log,
             $crate::commands::pick_root_dir,
             $crate::commands::get_config,

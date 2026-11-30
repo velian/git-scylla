@@ -87,6 +87,20 @@ export default function App() {
     engine.getNetwork().then(setNetwork).catch(report);
   }, [lagged, report]);
 
+  // A dropped `BatchDone` would leave its batch running in the drawer for
+  // ever, so every batch still shown running is asked after instead.
+  const drawerRef = useRef(batches);
+  drawerRef.current = batches;
+  useEffect(() => {
+    if (lagged === 0) return;
+    for (const id of jobs.unsettled(drawerRef.current)) {
+      engine
+        .batchStatus(id)
+        .then((status) => setBatches((prev) => jobs.settle(prev, id, status)))
+        .catch(report);
+    }
+  }, [lagged, report]);
+
   useEffect(() => {
     if (filter.trim() === "") {
       setQuery("");

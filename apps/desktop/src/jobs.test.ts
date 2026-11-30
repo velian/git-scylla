@@ -8,12 +8,22 @@ import {
   name,
   progress,
   reload,
+  settle,
   stateLabel,
+  unsettled,
   visible,
   type BatchView,
   type Drawer,
 } from "./jobs";
-import type { Action, JobOrigin, JobState, LogLine, UiEvent } from "./bindings";
+import type {
+  Action,
+  BatchStatusView,
+  BatchSummary,
+  JobOrigin,
+  JobState,
+  LogLine,
+  UiEvent,
+} from "./bindings";
 
 // ---- fixtures ----------------------------------------------------------
 
@@ -46,6 +56,14 @@ function log(id: number, ...texts: string[]): UiEvent {
 
 function batchDone(id: number, line = "1 ok in 0.1s"): UiEvent {
   return { type: "BatchDone", value: { id, summary: {}, line } } as unknown as UiEvent;
+}
+
+const LAGGED: UiEvent = { type: "Engine", value: { type: "Lagged" } };
+
+const SUMMARY: BatchSummary = { ok: 1, failed: 0, skipped: 0, cancelled: 0, pending: 0, duration: 100 };
+
+function finished(line = "1 ok in 0.1s"): BatchStatusView {
+  return { type: "Finished", value: { summary: SUMMARY, line } };
 }
 
 function only(state: Drawer): BatchView {
@@ -112,6 +130,42 @@ describe("apply", () => {
       NOW,
     );
     expect(state.logs[1].map((l) => l.text)).toEqual(["one", "two", "three"]);
+  });
+});
+
+// ---- after dropped events ----------------------------------------------
+
+describe("after dropped events", () => {
+  it("asks after every batch it still shows running, and no other", () => {
+    const state = apply(
+      EMPTY,
+      [job(1, 1, "/a", OK), batchDone(1), job(2, 2, "/b", RUNNING), job(3, 3, "/c", QUEUED), LAGGED],
+      NOW,
+    );
+    expect(unsettled(state)).toEqual([3, 2]);
+  });
+
+  it("shows a batch that finished during the gap as finished, with its summary", () => {
+    // The job's last state and the batch's `BatchDone` were both dropped.
+    const state = apply(EMPTY, [job(1, 7, "/a", RUNNING), LAGGED], NOW);
+    const settled = settle(state, 7, finished("1 ok in 0.1s"));
+    expect(isRunning(only(settled))).toBe(false);
+    expect(only(settled)).toMatchObject({ summary: SUMMARY, line: "1 ok in 0.1s" });
+  });
+
+  it("leaves a batch that is still running as it was", () => {
+    const state = apply(EMPTY, [job(1, 7, "/a", RUNNING), LAGGED], NOW);
+    expect(settle(state, 7, { type: "Running" })).toBe(state);
+  });
+
+  it("lets go of a batch the engine no longer keeps, rather than show it running for ever", () => {
+    const state = apply(EMPTY, [job(1, 7, "/a", RUNNING), job(2, 8, "/b", RUNNING)], NOW);
+    expect(settle(state, 7, { type: "Unknown" }).batches.map((b) => b.id)).toEqual([8]);
+  });
+
+  it("ignores an answer about a batch it does not show", () => {
+    const state = apply(EMPTY, [job(1, 7, "/a", RUNNING)], NOW);
+    expect(settle(state, 99, finished())).toBe(state);
   });
 });
 

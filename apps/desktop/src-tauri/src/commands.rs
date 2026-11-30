@@ -6,8 +6,8 @@ use crate::handoff::{self, Handoff};
 use crate::row::RepoRow;
 use crate::state::App;
 use crate::watch;
-use git_scylla_core::{Action, BatchId, JobId, JobOrigin, LogLine, RepoId};
-use git_scylla_engine::{Plan, PlanView, ScanId, Selection};
+use git_scylla_core::{Action, BatchId, BatchSummary, JobId, JobOrigin, LogLine, RepoId};
+use git_scylla_engine::{BatchStatus, Plan, PlanView, ScanId, Selection};
 use std::path::PathBuf;
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
@@ -81,6 +81,34 @@ pub async fn start_undo(app: State<'_, App>, id: BatchId, plan: Plan) -> Result<
 #[tauri::command]
 pub async fn cancel_batch(app: State<'_, App>, id: BatchId) -> Result<()> {
     Ok(app.engine.cancel_batch(id).await?)
+}
+
+/// Where a batch stands, for a drawer that was told events were dropped and so
+/// cannot know whether it missed the batch's `BatchDone`. A finished batch
+/// carries the same rendered line that event does.
+#[derive(Debug, Clone, serde::Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(tag = "type", content = "value")]
+pub enum BatchStatusView {
+    Running,
+    Finished {
+        summary: BatchSummary,
+        /// `31 ok, 3 failed, 13 skipped in 4.2s`, from [`BatchSummary::render`].
+        line: String,
+    },
+    /// The engine never started this batch, or no longer keeps it.
+    Unknown,
+}
+
+#[tauri::command]
+pub async fn batch_status(app: State<'_, App>, id: BatchId) -> Result<BatchStatusView> {
+    Ok(match app.engine.batch_status(id).await? {
+        BatchStatus::Running => BatchStatusView::Running,
+        BatchStatus::Finished(summary) => {
+            BatchStatusView::Finished { summary, line: summary.render() }
+        }
+        BatchStatus::Unknown => BatchStatusView::Unknown,
+    })
 }
 
 #[tauri::command]

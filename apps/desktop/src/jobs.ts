@@ -2,6 +2,7 @@
 import type {
   Action,
   BatchId,
+  BatchStatusView,
   BatchSummary,
   JobId,
   JobOrigin,
@@ -118,6 +119,33 @@ export function name(
 /** A transcript re-read from the engine, replacing whatever was accumulated. */
 export function reload(state: Drawer, id: JobId, lines: LogLine[]): Drawer {
   return { ...state, logs: { ...state.logs, [id]: lines } };
+}
+
+/**
+ * The batches to ask the engine about after events were dropped: every one
+ * still shown running, since its `BatchDone` may have been among them and
+ * waiting for it would show the batch running for ever.
+ */
+export function unsettled(state: Drawer): BatchId[] {
+  return state.batches.filter(isRunning).map((b) => b.id);
+}
+
+/** Fold in what the engine said of a batch when asked after dropped events. */
+export function settle(state: Drawer, id: BatchId, status: BatchStatusView): Drawer {
+  const at = state.batches.findIndex((b) => b.id === id);
+  if (at === -1) return state;
+  switch (status.type) {
+    case "Running":
+      return state;
+    case "Finished": {
+      const { summary, line } = status.value;
+      return { ...state, batches: replace(state.batches, at, { ...state.batches[at], summary, line }) };
+    }
+    case "Unknown":
+      // The drawer mirrors what the engine keeps; a batch it cannot answer
+      // for will never finish here.
+      return { ...state, batches: state.batches.filter((b) => b.id !== id) };
+  }
 }
 
 /** Whether a batch belongs on screen: user work always; background work only if it failed. */

@@ -131,6 +131,10 @@ sequenceDiagram
     batch->>handle: jobs(batch)
 ```
 
+Told that events were dropped, the loop asks the engine with `batch_status`
+rather than waiting on, since the `BatchDone` may have been one of them; a
+batch already finished ends the wait with its summary.
+
 A second task waits on `ctrl_c` and calls `cancel_batch` when it fires. The
 process is never killed directly: a killed process leaves its `git` children,
 and their `ssh` grandchildren, running past it.

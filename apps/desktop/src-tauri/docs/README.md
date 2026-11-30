@@ -148,7 +148,11 @@ flowchart TD
 `coalesce` collapses the two high-frequency event kinds — `ReposUpserted` and
 `ScanProgress` — to their latest value per key within a tick; everything else
 passes through in order. A `RecvError::Lagged` becomes an explicit
-`Event::Lagged` in the stream rather than a silent gap.
+`Event::Lagged` in the stream rather than a silent gap. What was dropped is
+not recovered from the stream; the frontend asks again for what it needs, and
+`batch_status` is how it learns that a batch it still shows running finished
+in the gap. It answers with a `BatchStatusView`, whose finished case carries
+the same rendered line as `BatchDone`.
 
 `UiEvent` wraps `Event` and projects two variants instead of passing them
 through: `Rows` carries `RepoRow` (the grid's `Badge` included, so the

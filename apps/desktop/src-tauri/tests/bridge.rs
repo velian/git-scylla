@@ -242,6 +242,32 @@ fn a_batch_runs_through_the_bridge_and_its_transcript_comes_back() {
 }
 
 #[test]
+fn a_batch_can_be_asked_whether_it_finished_and_answers_with_its_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 3);
+    let window = app();
+    call(&window, "start_scan", json!({ "roots": [root], "nested": false })).unwrap();
+    eventually("3 repositories to be probed", || {
+        let snaps = call(&window, "get_snapshot", json!({})).unwrap();
+        (snaps.as_array().unwrap().len() == 3).then_some(())
+    });
+
+    // No upstreams, so every row is a skip and the batch finishes as it starts.
+    let action = Action::Pull { mode: PullMode::FfOnly };
+    let sheet =
+        call(&window, "plan", json!({ "action": action, "selection": Selection::All })).unwrap();
+    let batch = call(&window, "start_batch", json!({ "plan": sheet["plan"] })).unwrap();
+
+    let status = call(&window, "batch_status", json!({ "id": batch })).expect("batch_status");
+    assert_eq!(status["type"], "Finished", "{status}");
+    assert_eq!(status["value"]["summary"]["skipped"], 3);
+    assert!(status["value"]["line"].as_str().unwrap().starts_with("3 skipped"), "{status}");
+
+    let status = call(&window, "batch_status", json!({ "id": 999 })).expect("batch_status");
+    assert_eq!(status, json!({ "type": "Unknown" }));
+}
+
+#[test]
 fn a_failure_crosses_as_kind_and_message_not_a_debug_string() {
     let tmp = tempfile::tempdir().unwrap();
     repos(tmp.path(), 1);
@@ -278,6 +304,7 @@ fn the_command_list_shipped_is_the_command_list_tested() {
         "plan",
         "start_batch",
         "cancel_batch",
+        "batch_status",
         "job_log",
         "pick_root_dir",
     ] {

@@ -5,11 +5,12 @@ use crate::progress::Progress;
 use crate::store::{self, LastRun};
 use crate::BatchArgs;
 use git_scylla_core::{Action, BatchId, BatchSummary, Job, JobOrigin, JobState, LogLine};
-use git_scylla_engine::{Config, ConfirmGuard, Engine, EngineHandle, Event, Plan};
+use git_scylla_engine::{BatchStatus, Config, ConfirmGuard, Engine, EngineHandle, Event, Plan};
 use serde::Serialize;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use tokio::sync::broadcast;
 
 const JSON_LOG_LINES: usize = 200;
 
@@ -130,7 +131,6 @@ async fn execute(handle: &EngineHandle, plan: Plan) -> (BatchId, BatchSummary, V
     let mut events = handle.subscribe();
     let batch = handle.start_batch(plan, JobOrigin::User).await.expect("engine running");
     let mut progress = Progress::new(total);
-    let mut summary = BatchSummary::default();
 
     // Ctrl-C cancels the batch rather than killing the process, so `git` and
     // any `ssh` it spawned exit cleanly instead of being orphaned.
@@ -144,6 +144,26 @@ async fn execute(handle: &EngineHandle, plan: Plan) -> (BatchId, BatchSummary, V
         })
     };
 
+    let summary = wait(handle, &mut events, batch, &mut progress).await;
+    progress.erase();
+    interrupt.abort();
+
+    let jobs = handle.jobs(batch).await.unwrap_or_default();
+    (batch, summary, jobs)
+}
+
+/// Wait for `batch` to finish, showing its jobs move as they do.
+///
+/// Told that events were dropped, it asks the engine rather than waiting on:
+/// the `BatchDone` it is waiting for may have been one of them. Anything
+/// emitted after the answer is still ahead of it in the channel, so a batch
+/// still running when asked is caught by its event, or by the next lag.
+async fn wait(
+    handle: &EngineHandle,
+    events: &mut broadcast::Receiver<Event>,
+    batch: BatchId,
+    progress: &mut Progress,
+) -> BatchSummary {
     loop {
         match events.recv().await {
             Ok(Event::JobStateChanged { repo, state, .. }) => match state {
@@ -151,20 +171,18 @@ async fn execute(handle: &EngineHandle, plan: Plan) -> (BatchId, BatchSummary, V
                 s if s.is_terminal() => progress.finished(&repo, &s),
                 _ => {}
             },
-            Ok(Event::BatchDone { id, summary: s }) if id == batch => {
-                summary = s;
-                break;
-            }
+            Ok(Event::BatchDone { id, summary }) if id == batch => return summary,
             Ok(_) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => break,
+            Err(broadcast::error::RecvError::Lagged(_)) => match handle.batch_status(batch).await {
+                Ok(BatchStatus::Running) => {}
+                Ok(BatchStatus::Finished(summary)) => return summary,
+                // The engine keeps the batch it is running, so this is a
+                // batch that cannot finish now, and neither can the wait.
+                Ok(BatchStatus::Unknown) | Err(_) => return BatchSummary::default(),
+            },
+            Err(broadcast::error::RecvError::Closed) => return BatchSummary::default(),
         }
     }
-    progress.erase();
-    interrupt.abort();
-
-    let jobs = handle.jobs(batch).await.unwrap_or_default();
-    (batch, summary, jobs)
 }
 
 enum Confirmed {
@@ -336,6 +354,43 @@ pub fn list_jobs() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git_scylla_core::{RepoId, SkipReason};
+    use git_scylla_engine::EVENT_BACKLOG;
+    use std::time::Duration;
+
+    /// A plan that skips `n` repositories: a batch that finishes the moment it
+    /// starts, after one event per row, with no repository on disk.
+    fn skipping(n: usize) -> Plan {
+        Plan {
+            action: Action::Fetch { prune: false, tags: false },
+            eligible: Vec::new(),
+            skipped: (0..n)
+                .map(|i| (RepoId::from_canonical(format!("/nowhere/r{i}")), SkipReason::NoRemote))
+                .collect(),
+            considered: n,
+            warning: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_missed_the_batch_finishing_still_returns_its_summary() {
+        let engine = Engine::start(Config::default());
+        let handle = engine.handle();
+        let mut events = handle.subscribe();
+        let batch = handle.start_batch(skipping(1), JobOrigin::User).await.unwrap();
+        // More events than the channel holds, all after the first batch's
+        // `BatchDone`, so a subscriber that has not read yet loses it.
+        handle.start_batch(skipping(EVENT_BACKLOG + 1), JobOrigin::User).await.unwrap();
+
+        let mut progress = Progress::new(0);
+        let waited = wait(&handle, &mut events, batch, &mut progress);
+        let summary = tokio::time::timeout(Duration::from_secs(10), waited)
+            .await
+            .expect("the wait never learned that the batch had finished");
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.pending, 0);
+        engine.shutdown().await;
+    }
 
     #[test]
     fn a_lease_push_takes_the_count_and_nothing_else() {
