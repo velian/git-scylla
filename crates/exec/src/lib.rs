@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 /// How long a child gets between `SIGTERM` and `SIGKILL`.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// How long to wait for the pipes to close after the group is dead.
+/// How long to wait for the pipes to close once the child has stopped. What
+/// was read by then is kept either way.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
@@ -186,32 +187,36 @@ impl GitCommand {
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(1024);
-        tokio::spawn(lines::pump(stdout, Stream::Stdout, tx.clone()));
-        tokio::spawn(lines::pump(stderr, Stream::Stderr, tx));
+        let pumps = [
+            tokio::spawn(lines::pump(stdout, Stream::Stdout, tx.clone())),
+            tokio::spawn(lines::pump(stderr, Stream::Stderr, tx)),
+        ];
 
-        let drain = tokio::spawn(async move {
-            let mut t = Transcript::new(cap);
+        // The transcript lives here rather than in a task, so giving up on the
+        // drain keeps every line already collected.
+        let mut transcript = Transcript::new(cap);
+        let collect = async {
             while let Some(line) = rx.recv().await {
-                t.push(line);
-            }
-            t
-        });
-
-        let (stop, code) = wait_or_kill(&mut child, pgid, deadline, cancel.as_ref()).await;
-
-        let mut transcript = match tokio::time::timeout(DRAIN_TIMEOUT, drain).await {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => {
-                tracing::error!(%e, "transcript collector panicked");
-                Transcript::new(cap)
-            }
-            Err(_) => {
-                tracing::warn!("gave up draining child output");
-                Transcript::new(cap)
+                transcript.push(line);
             }
         };
+        let (stop, code, drained) =
+            wait_then_drain(&mut child, pgid, deadline, cancel.as_ref(), collect).await;
+
         if let Some(note) = stop_notice(stop, deadline.saturating_duration_since(started)) {
             transcript.push(LogLine::notice(note));
+        }
+        if drained == Drain::Abandoned {
+            // Whatever holds the write end may never let go; the pumps would
+            // otherwise sit on the read end for as long as it does.
+            for pump in pumps {
+                pump.abort();
+            }
+            transcript.push(LogLine::notice(format!(
+                "stopped reading output {:.1}s after git stopped; something it started still \
+                 holds the pipe, so this transcript may be incomplete",
+                DRAIN_TIMEOUT.as_secs_f64()
+            )));
         }
 
         Ok(Outcome { code, log: transcript.finish(), duration: started.elapsed(), stop })
@@ -223,29 +228,17 @@ impl GitCommand {
         let cancel = self.cancel.clone();
         let (mut child, pgid) = self.spawn()?;
 
-        let mut stdout_pipe = child.stdout.take().expect("piped");
-        let mut stderr_pipe = child.stderr.take().expect("piped");
-        let out = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut buf).await;
-            buf
-        });
-        let err = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut buf).await;
-            buf
-        });
-
-        let (stop, code) = wait_or_kill(&mut child, pgid, deadline, cancel.as_ref()).await;
-
-        let stdout = tokio::time::timeout(DRAIN_TIMEOUT, out)
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()))
-            .unwrap_or_default();
-        let stderr = tokio::time::timeout(DRAIN_TIMEOUT, err)
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()))
-            .unwrap_or_default();
+        let stdout_pipe = child.stdout.take().expect("piped");
+        let stderr_pipe = child.stderr.take().expect("piped");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        // Read into buffers owned here, so giving up on the drain keeps the
+        // bytes already read. Dropping the read closes both pipes.
+        let read = async {
+            tokio::join!(read_all(stdout_pipe, &mut stdout), read_all(stderr_pipe, &mut stderr));
+        };
+        let (stop, code, _) =
+            wait_then_drain(&mut child, pgid, deadline, cancel.as_ref(), read).await;
 
         Ok(Captured {
             code,
@@ -275,6 +268,63 @@ impl GitCommand {
             cmd.spawn().map_err(|source| ExecError::Spawn { dir: self.dir.clone(), source })?;
         let pgid = child.id().ok_or(ExecError::NoPid)? as i32;
         Ok((child, pgid))
+    }
+}
+
+/// Whether the child's pipes closed after it stopped, or we stopped waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drain {
+    Closed,
+    Abandoned,
+}
+
+/// Wait for the child while `drain` reads its output, then give `drain` up to
+/// [`DRAIN_TIMEOUT`] to see the pipes close.
+///
+/// The pipes outlive the child when something it started still holds them
+/// open — usually an `ssh` connection kept alive for reuse. Nothing signals it
+/// when the child exits on its own, and it may have left the process group, so
+/// a group kill need not reach it either. Giving up drops `drain` mid-read; it
+/// must keep what it already read somewhere the caller owns.
+async fn wait_then_drain(
+    child: &mut Child,
+    pgid: i32,
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+    drain: impl std::future::Future<Output = ()>,
+) -> (Stop, Option<i32>, Drain) {
+    tokio::pin!(drain);
+    let waited = wait_or_kill(child, pgid, deadline, cancel);
+    tokio::pin!(waited);
+
+    let mut closed = false;
+    let (stop, code) = loop {
+        tokio::select! {
+            r = &mut waited => break r,
+            () = &mut drain, if !closed => closed = true,
+        }
+    };
+    if closed || tokio::time::timeout(DRAIN_TIMEOUT, &mut drain).await.is_ok() {
+        return (stop, code, Drain::Closed);
+    }
+    tracing::warn!("gave up draining child output; keeping what was read");
+    (stop, code, Drain::Abandoned)
+}
+
+/// Append everything `pipe` yields to `buf` until it closes. Reads in chunks
+/// with `read`, which is cancel-safe, so bytes read before this future is
+/// dropped are already in `buf`.
+async fn read_all(mut pipe: impl tokio::io::AsyncRead + Unpin, buf: &mut Vec<u8>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                tracing::debug!(%e, "child pipe read failed");
+                break;
+            }
+        }
     }
 }
 

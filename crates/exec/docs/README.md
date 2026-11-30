@@ -87,11 +87,10 @@ sequenceDiagram
     participant Caller
     participant Child
     participant Pump as lines::pump ×2
-    participant Drain as drain task
 
     Caller->>Child: spawn()
     Caller->>Pump: take stdout/stderr, spawn pumps
-    Pump->>Drain: LogLine per line, via mpsc
+    Pump->>Caller: LogLine per line, via mpsc, into the Transcript
     Caller->>Child: select! { wait(), sleep(deadline), cancel }
     alt exits first
         Child-->>Caller: exit code
@@ -99,8 +98,7 @@ sequenceDiagram
         Caller->>Child: terminate_group (SIGTERM, grace, SIGKILL)
         Child-->>Caller: exit code (reaped)
     end
-    Caller->>Drain: await, with a timeout
-    Drain-->>Caller: Transcript
+    Caller->>Pump: keep collecting until the pipes close, or DRAIN_TIMEOUT
 ```
 
 The pipes are taken and their pump tasks spawned before anything awaits the
@@ -108,9 +106,19 @@ child. A `select!` races `child.wait()` against the deadline and an optional
 `CancellationToken`. `Child::wait` is cancel-safe, so losing that race and
 calling it again after killing the group is sound.
 
-`DRAIN_TIMEOUT` bounds the wait for the drain task after the group is dead.
-With no process left to hold the write end, the read side should already be
-closed; the timeout only prevents a stuck drain from hanging the caller.
+`wait_then_drain` collects output while it waits, then gives the pipes
+`DRAIN_TIMEOUT` to close once the child has stopped. They usually close at
+once. They do not when something the child started still holds the write end —
+most often an `ssh` connection kept alive for reuse, which nothing signals when
+`git` exits on its own and which may have left the process group anyway.
+
+Giving up on the drain keeps what was read. The transcript and the capture
+buffers are owned by the caller, not by a task that has to finish to hand them
+back, so abandoning the read loses nothing already collected. `run` ends the
+transcript with a `Stream::Notice` saying it may be incomplete, and aborts the
+pumps so they stop holding the read end; `capture` returns the bytes read so
+far. A failed fetch still shows the `fatal:` line that explains it, and
+offline detection, which reads the transcript, still has it to match on.
 
 ## Killing a process group
 

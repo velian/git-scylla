@@ -42,6 +42,7 @@ async fn a_successful_command_reports_its_output_in_order() {
     assert!(texts.contains(&"one"), "{texts:?}");
     assert!(texts.contains(&"two"), "{texts:?}");
     assert!(texts.contains(&"three"), "{texts:?}");
+    assert_eq!(texts.len(), 3, "pipes that close normally add no notice: {texts:?}");
 
     assert_eq!(out.log.iter().find(|l| l.text == "two").unwrap().stream, Stream::Stderr);
     assert_eq!(out.log.iter().find(|l| l.text == "one").unwrap().stream, Stream::Stdout);
@@ -395,4 +396,77 @@ async fn a_refused_connection_fails_immediately() {
     assert!(!out.success());
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     assert!(out.last_stderr().is_some_and(|e| e.contains("unable to access")), "{:?}", out.log);
+}
+
+/// Kills the process whose pid a script wrote to `pidfile`, when dropped —
+/// so a test that leaves something holding the pipes cleans it up whether its
+/// assertions pass or not.
+struct KillOnDrop(PathBuf);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let Ok(pid) = std::fs::read_to_string(&self.0) else { return };
+        let _ = std::process::Command::new("kill").args(["-KILL", pid.trim()]).status();
+    }
+}
+
+/// A script that prints, backgrounds a `sleep` that inherits both pipes —
+/// standing in for an `ssh` connection kept alive for reuse — and exits.
+fn leaves_a_pipe_holder(pidfile: &Path, print: &str) -> String {
+    format!("sh -c '{print}; sleep 30 & echo $! > {}'", pidfile.display())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_pipe_drain_keeps_the_transcript() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let repo = repo(&dir);
+    let pidfile = dir.join("holder.pid");
+    let _holder = KillOnDrop(pidfile.clone());
+
+    let started = Instant::now();
+    let out = via_alias(
+        &repo,
+        &leaves_a_pipe_holder(&pidfile, "echo fatal: Could not read from remote repository. >&2"),
+    )
+    .run(Instant::now() + Duration::from_secs(20))
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(out.stop, Stop::Exited);
+    let texts: Vec<(&str, Stream)> = out.log.iter().map(|l| (l.text.as_str(), l.stream)).collect();
+    assert_eq!(
+        texts.first(),
+        Some(&("fatal: Could not read from remote repository.", Stream::Stderr)),
+        "{texts:?}"
+    );
+    assert_eq!(out.last_stderr(), Some("fatal: Could not read from remote repository."));
+    let notice = out.log.last().filter(|l| l.stream == Stream::Notice).expect("a closing notice");
+    assert!(notice.text.contains("incomplete"), "{}", notice.text);
+    assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}; the drain is bounded at 2 s");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_pipe_drain_keeps_the_captured_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let repo = repo(&dir);
+    let pidfile = dir.join("holder.pid");
+    let _holder = KillOnDrop(pidfile.clone());
+
+    let started = Instant::now();
+    let out = via_alias(
+        &repo,
+        &leaves_a_pipe_holder(&pidfile, "printf \"1 .M a.txt\\0\"; echo warning: slow >&2"),
+    )
+    .capture(Instant::now() + Duration::from_secs(20))
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(out.success());
+    assert_eq!(out.stdout, b"1 .M a.txt\0", "the bytes read before the drain was abandoned");
+    assert_eq!(out.stderr, "warning: slow");
+    assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}; the drain is bounded at 2 s");
 }
