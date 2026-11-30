@@ -149,8 +149,8 @@ process runs are the same strings.
 
 Names an action carries — a revision, a branch, a remote — go into that argv
 as they are, so one beginning with `-` would be read as an option. `steps()`
-does not guard against it; the engine's gate refuses such an action with
-`SkipReason::LooksLikeAnOption` before it can run.
+does not guard against it; the engine validates the names the user typed and
+refuses such an action with `SkipReason::LooksLikeAnOption` before it can run.
 
 ```mermaid
 graph LR

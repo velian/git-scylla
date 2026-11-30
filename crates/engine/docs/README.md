@@ -177,11 +177,14 @@ are blocked by a stale snapshot, a bare repository, an operation already in
 progress, a detached HEAD, or a dirty worktree; `Fetch` is exempt from all
 but the first two, since it never touches the worktree.
 
-Before any of that it refuses a name that begins with `-`: a revision, branch
-name, start point or remote that `steps()` would place in git's argument list
-as an option. A branch `-D` from `main` is `git branch -D main`. The check is
-on the action as it will run, so it catches a name a placeholder rendered for
-one repository, and the second pass is what sees those. `-` alone as a
+Before any of that it validates the names the user typed, and refuses one
+that begins with `-`: a revision, branch name, start point or remote that
+`steps()` would place in git's argument list as an option. A branch `-D` from
+`main` is `git branch -D main`. This is validating rather than gating — the
+name is a fact the user typed, and the remedy is to type another — and it sits
+in `evaluate` only so that it is applied to the action as it will run: it
+catches a name a placeholder rendered for one repository, and the second pass
+is what sees those. `-` alone as a
 checkout target is git's name for the previous branch and is allowed. `Custom`
 is exempt: its argument list is the user's own, and acknowledged as such.
 

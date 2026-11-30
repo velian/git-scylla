@@ -62,6 +62,7 @@ pub fn evaluate(
     now: SystemTime,
     policy: &Policy,
 ) -> Eligibility {
+    // Validating what the user typed; everything after it is the gate.
     if let Some(name) = looks_like_an_option(action) {
         return Eligibility::Skip(SkipReason::LooksLikeAnOption(name.to_string()));
     }
@@ -94,6 +95,12 @@ pub fn evaluate(
 
 /// The first name the user typed that `git` would read as an option.
 ///
+/// This is validating, not gating: the name is a fact the user typed rather
+/// than one the engine derived, and the remedy is to type something else, not
+/// to change the repository. It is checked in [`evaluate`] only because that
+/// is called on the action at both stages of planning, the second time as it
+/// will run.
+///
 /// Each of these is placed in the argument list as it is, so one beginning
 /// with `-` stops being a name: a branch `-D` from `main` is `git branch -D
 /// main`, which deletes `main`. Running arbitrary commands is what `Custom` is
@@ -101,8 +108,8 @@ pub fn evaluate(
 /// second way to do it.
 ///
 /// Judged on the action as it will run, so a name a placeholder rendered is
-/// caught as surely as one typed. It is a fact about the action, not the
-/// repository, so it is asked before anything about the snapshot.
+/// caught as surely as one typed. It needs nothing from the snapshot, so it is
+/// asked before any of the gate's rules.
 fn looks_like_an_option(action: &Action) -> Option<&str> {
     let dashed = |name: &str| name.starts_with('-');
     match action {
