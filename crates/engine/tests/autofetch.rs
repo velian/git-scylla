@@ -1,13 +1,17 @@
 //! Automatic fetching, against the engine.
 
-use git_scylla_core::{Action, FetchSchedule, JobOrigin, JobState, Network, Outage, SkipReason};
+use git_scylla_core::{
+    Action, FetchHealth, FetchSchedule, JobOrigin, JobState, Network, Outage, ProbeOutcome, Remote,
+    RepoId, RepoKind, RepoSnapshot, SkipReason,
+};
 use git_scylla_engine::{
     Config, Engine, EngineHandle, Event, FetchPolicy, FixedRoute, Plan, Policy, Selection,
 };
+use git_scylla_probe::{BoxFuture, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest};
 use git_scylla_testkit::{git, hermetic_env};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 struct World {
     dir: PathBuf,
@@ -704,4 +708,146 @@ async fn a_remote_on_this_disk_cannot_answer_for_the_network() {
     assert!(changes.iter().all(|n| n.is_down()), "a path remote lifted the verdict: {changes:?}");
     assert_eq!(h.network().await.unwrap().outage(), Some(Outage::Unreachable));
     engine.shutdown().await;
+}
+
+/// A probe that gives the answers it is handed, in order, one per probe.
+///
+/// What a probe reports about fetch health is only the starting point: the
+/// engine carries its own across probes. So the first answer can stand in for
+/// a history of failed fetches, and the rest show what survives a probe.
+struct Scripted {
+    answers: std::sync::Mutex<std::collections::VecDeque<RepoSnapshot>>,
+}
+
+impl Probe for Scripted {
+    fn probe<'a>(&'a self, _req: ProbeRequest) -> BoxFuture<'a, RepoSnapshot> {
+        let snap = self.answers.lock().unwrap().pop_front().expect("probed more than scripted");
+        Box::pin(async move { snap })
+    }
+
+    fn refs<'a>(
+        &'a self,
+        _repos: Vec<RefRequest>,
+        _query: RefQuery,
+    ) -> BoxFuture<'a, Vec<Result<RefAnswer, RefError>>> {
+        unreachable!("no plan is made here")
+    }
+}
+
+/// Probe one repository with each of `answers` in turn — a scan, then a
+/// refresh per answer after the first — and return what the engine kept.
+async fn probed_in_turn(dir: &Path, answers: Vec<RepoSnapshot>) -> Vec<RepoSnapshot> {
+    let root = dir.canonicalize().unwrap().join("repos");
+    let path = root.join("a");
+    std::fs::create_dir_all(path.join(".git")).unwrap();
+    let answers: Vec<RepoSnapshot> = answers
+        .into_iter()
+        .map(|s| RepoSnapshot { id: RepoId::from_canonical(path.clone()), path: path.clone(), ..s })
+        .collect();
+    let rounds = answers.len();
+    let probe = Arc::new(Scripted { answers: std::sync::Mutex::new(answers.into()) });
+    // Nothing is fetched behind the test's back: what is left is what the
+    // probes did to the schedule.
+    let engine = Engine::with_probe(
+        Config {
+            fetch: FetchPolicy { enabled: false, ..FetchPolicy::default() },
+            ..config(Duration::from_secs(900))
+        },
+        probe,
+    );
+    let h = engine.handle();
+    let id = h.scan_to_completion(vec![root], false).await.unwrap().snapshots[0].id.clone();
+    for _ in 1..rounds {
+        let mut events = h.subscribe();
+        h.refresh_repo(id.clone()).await.unwrap();
+        while !matches!(events.recv().await.unwrap(), Event::ReposUpserted(_)) {}
+    }
+    let snaps = h.snapshot().await.unwrap();
+    engine.shutdown().await;
+    snaps
+}
+
+fn hosted(at: SystemTime) -> RepoSnapshot {
+    let mut snap = RepoSnapshot::stub("/placeholder");
+    snap.remotes =
+        vec![Remote { name: "origin".into(), host: Some("git.example".into()), web: None }];
+    snap.probed_at = at;
+    snap.fetch = FetchHealth::due_now(at);
+    snap
+}
+
+fn timed_out(at: SystemTime) -> RepoSnapshot {
+    let id = RepoId::from_canonical(PathBuf::from("/placeholder"));
+    RepoSnapshot::failed(id, RepoKind::Normal, at, ProbeOutcome::Timeout)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_that_times_out_does_not_lift_a_quarantine() {
+    // Quarantine is lifted by the user asking for a fetch, and by nothing
+    // else. A slow `git status` is not the user asking.
+    let tmp = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let succeeded = now - Duration::from_secs(86_400);
+    let quarantined = FetchHealth {
+        last_attempt: Some(now - Duration::from_secs(60)),
+        last_success: Some(succeeded),
+        schedule: FetchSchedule::Quarantined {
+            since: now - Duration::from_secs(60),
+            last_error: "fatal: repository not found".into(),
+        },
+    };
+    let first = RepoSnapshot { fetch: quarantined.clone(), ..hosted(now) };
+
+    let snaps = probed_in_turn(tmp.path(), vec![first, timed_out(now), hosted(now)]).await;
+
+    assert_eq!(snaps[0].outcome, ProbeOutcome::Ok);
+    assert_eq!(snaps[0].fetch, quarantined);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_that_errors_does_not_reset_a_backoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let backing_off = FetchHealth {
+        last_attempt: Some(now - Duration::from_secs(60)),
+        last_success: None,
+        schedule: FetchSchedule::BackingOff {
+            until: now + Duration::from_secs(3_600),
+            failures: 2,
+        },
+    };
+    let first = RepoSnapshot { fetch: backing_off.clone(), ..hosted(now) };
+    let errored = RepoSnapshot {
+        outcome: ProbeOutcome::Error("fatal: index file corrupt".into()),
+        ..timed_out(now)
+    };
+
+    let snaps = probed_in_turn(tmp.path(), vec![first, errored, hosted(now)]).await;
+
+    assert_eq!(snaps[0].outcome, ProbeOutcome::Ok);
+    assert_eq!(snaps[0].fetch, backing_off);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_probe_that_finds_no_remotes_still_disables_fetching() {
+    // The one probe whose word on fetch health is taken over the engine's:
+    // with no remote there is nothing to back off from.
+    let tmp = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let backing_off = FetchHealth {
+        last_attempt: Some(now - Duration::from_secs(60)),
+        last_success: None,
+        schedule: FetchSchedule::BackingOff {
+            until: now + Duration::from_secs(3_600),
+            failures: 2,
+        },
+    };
+    let first = RepoSnapshot { fetch: backing_off, ..hosted(now) };
+    let mut remoteless = hosted(now);
+    remoteless.remotes.clear();
+    remoteless.fetch = FetchHealth::disabled();
+
+    let snaps = probed_in_turn(tmp.path(), vec![first, remoteless]).await;
+
+    assert_eq!(snaps[0].fetch, FetchHealth::disabled());
 }

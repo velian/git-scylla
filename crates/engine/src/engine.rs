@@ -13,7 +13,7 @@ use crate::sched::{Limits, Permits, Scheduler, Ticket};
 use crate::Selection;
 use git_scylla_core::{
     looks_offline, Action, Batch, BatchId, BatchSummary, FetchHealth, FetchSchedule, Job, JobId,
-    JobOrigin, JobState, LogLine, Network, RepoId, RepoSnapshot, Stream,
+    JobOrigin, JobState, LogLine, Network, ProbeOutcome, RepoId, RepoSnapshot, Stream,
 };
 use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walker};
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest, RefQuery, RefRequest};
@@ -1118,7 +1118,8 @@ impl Actor {
                 // waiting on it has still had its answer, so it may settle.
                 if self.found.contains_key(&snap.id) {
                     self.from_cache.remove(&snap.id);
-                    snap.fetch = carried_health(self.snapshots.get(&snap.id), snap.fetch);
+                    snap.fetch =
+                        carried_health(self.snapshots.get(&snap.id), snap.fetch, &snap.outcome);
                     snap.watched = self.watched.contains(&snap.id);
                     self.snapshots.insert(snap.id.clone(), snap.clone());
                     self.cache_dirty = true;
@@ -1220,7 +1221,21 @@ impl Actor {
     }
 }
 
-fn carried_health(previous: Option<&RepoSnapshot>, probed: FetchHealth) -> FetchHealth {
+/// The fetch health a newly probed repository should carry.
+///
+/// Fetch health is the engine's, built up over fetches; a probe only says
+/// where it starts and when it has to stop. A probe that did not succeed says
+/// neither — a failed snapshot reads as having no remotes because nothing was
+/// read, not because there are none — so it keeps whatever was there. Taking
+/// it at its word would drop a quarantine the user is meant to lift by hand.
+fn carried_health(
+    previous: Option<&RepoSnapshot>,
+    probed: FetchHealth,
+    outcome: &ProbeOutcome,
+) -> FetchHealth {
+    if *outcome != ProbeOutcome::Ok {
+        return previous.map_or(probed, |prev| prev.fetch.clone());
+    }
     if probed.schedule == FetchSchedule::Disabled {
         return probed;
     }

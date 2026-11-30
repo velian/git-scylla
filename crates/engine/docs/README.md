@@ -261,6 +261,13 @@ a background attempt. `manual_attempt` resets backoff and quarantine before
 applying the same transition, so a fetch the user asked for always starts a
 clean cycle regardless of the repository's prior failures.
 
+A probe does not reset fetch health. Its answer starts a repository at
+`Due` when it has a remote and at `Disabled` when it has none, and after that
+the engine carries its own health from one snapshot to the next. Only a
+successful probe that finds no remotes overrides it. A probe that timed out
+or errored read nothing, so its snapshot keeps the previous health as it was:
+a slow `git status` does not lift a quarantine or cut a backoff short.
+
 The fetch scheduler is gated on the first scan having settled: nothing
 fetches until the initial walk of the working set is done.
 
