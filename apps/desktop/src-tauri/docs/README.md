@@ -178,7 +178,8 @@ sequenceDiagram
     Watch->>Watcher: Watcher::start(roots, tx, DEBOUNCE)
     Watch->>Engine: watched()
     Watch->>Watcher: reindex(repositories)
-    Watch->>Engine: set_watched(the same repositories)
+    Watcher-->>Watch: those under a watched root
+    Watch->>Engine: set_watched(those)
     loop invalidations
         Watcher-->>Watch: Invalidation (via channel)
         Watch->>Engine: invalidate(what)
@@ -188,8 +189,11 @@ sequenceDiagram
 `follow_working_set` runs for the life of the application, independent of
 any one watcher. Whenever a repository is removed, or a snapshot arrives that
 is not watched, it re-reads the engine's working set, rebuilds the watcher's
-index from it, and tells the engine that exactly those repositories are
-watched. An unwatched snapshot is a repository the index has not heard of —
+index from it, and tells the engine that exactly the repositories the index
+took are watched. The index takes only those under a root the watcher
+watches: a repository left over from earlier roots, or a cached row under a
+root not watched this run, stays unwatched and is judged by age, because no
+change in it can reach the watcher. An unwatched snapshot is a repository the index has not heard of —
 one a scan has just found, or one discovered after the scan because it was
 cloned into a root — so it is the signal however the engine learned of it.
 Events already queued are folded into the same rebuild, so a scan's burst of
@@ -197,7 +201,14 @@ probes costs a handful of them rather than one each.
 
 Coverage is per repository. Until the index holds a repository, the engine
 judges its snapshot by age like any other; trusting it as current would mean
-trusting a watcher that drops every change made in it.
+trusting a watcher that drops every change made in it. A row still served from
+the startup cache is stale whatever its coverage, so holding one under a
+watched root in the index changes nothing until the scan confirms it, at which
+point the watcher already attributes changes to it.
+
+Because an unwatched snapshot asks for a rebuild, a repository under no
+watched root asks again each time it is probed; the rebuild finds nothing to
+change and tells the engine nothing new, so it does not repeat.
 
 A watcher that fails to start is logged, not surfaced — the grid still works,
 driven by `Refresh` instead of filesystem events — and the engine is told no

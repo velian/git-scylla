@@ -150,6 +150,8 @@ impl IndexHandle {
 pub struct Watcher {
     /// Held, not used: `notify` stops when its watcher is dropped.
     _backend: notify::RecommendedWatcher,
+    /// What `notify` is watching, canonical, as repository paths are.
+    roots: Vec<PathBuf>,
     index: Arc<Mutex<Index>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -215,12 +217,26 @@ impl Watcher {
             }
         });
 
-        Ok(Self { _backend: backend, index, task })
+        // A root that cannot be canonicalized was still watched as given.
+        let roots = roots.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone())).collect();
+        Ok(Self { _backend: backend, roots, index, task })
     }
 
-    /// Replace the path → repository index.
-    pub fn reindex(&self, repos: impl IntoIterator<Item = Watched>) {
-        self.index_handle().replace(repos);
+    /// Replace the path → repository index with those of `repos` under a
+    /// watched root, and return the ones taken.
+    ///
+    /// Any other repository is left out: no change in it reaches this
+    /// watcher, so the index holding it would claim a coverage nothing
+    /// provides. The returned list is exactly what the watcher can attribute
+    /// a change to.
+    pub fn reindex(&self, repos: impl IntoIterator<Item = Watched>) -> Vec<RepoId> {
+        let covered: Vec<Watched> = repos
+            .into_iter()
+            .filter(|w| self.roots.iter().any(|root| w.path.starts_with(root)))
+            .collect();
+        let ids = covered.iter().map(|w| w.id.clone()).collect();
+        self.index_handle().replace(covered);
+        ids
     }
 
     /// A handle to the index, detached from the watcher.
@@ -495,6 +511,28 @@ mod backend {
             }
         }
         panic!("a repository appearing under a watched root went unreported");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_repository_under_a_watched_root_is_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // As given, not canonical: on macOS the temporary directory sits
+        // behind a symlink, while repository paths are always canonical.
+        let root = tmp.path().join("watched");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = tmp.path().canonicalize().unwrap();
+        let inside = canonical.join("watched/api");
+        let outside = canonical.join("elsewhere/web");
+        let repo = |path: &Path| Watched {
+            id: RepoId::from_canonical(path),
+            path: path.to_path_buf(),
+            bare: false,
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let watcher = Watcher::start(&[root], tx, Duration::from_millis(100)).unwrap();
+        let indexed = watcher.reindex([repo(&inside), repo(&outside)]);
+        assert_eq!(indexed, [RepoId::from_canonical(&inside)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

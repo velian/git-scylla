@@ -85,16 +85,16 @@ fn moves_the_index(event: &Event) -> bool {
 }
 
 /// Fill the index from what the engine holds right now, and tell the engine
-/// that exactly those repositories are watched. Called with the slot locked,
-/// so two reindexes cannot cross and leave the engine trusting a repository
-/// the index has since lost.
+/// that exactly the repositories it took are watched: those under a root the
+/// watcher watches, not one left from earlier roots or served from the cache
+/// under a root it does not. Called with the slot locked, so two reindexes
+/// cannot cross and leave the engine trusting a repository the index has since
+/// lost.
 async fn reindex(engine: &EngineHandle, watcher: Option<&Watcher>) {
     let covered = match watcher {
         Some(w) => {
-            let Ok(watched) = engine.watched().await else { return };
-            let ids = watched.iter().map(|r| r.id.clone()).collect();
-            w.reindex(watched);
-            ids
+            let Ok(held) = engine.watched().await else { return };
+            w.reindex(held)
         }
         None => Vec::new(),
     };

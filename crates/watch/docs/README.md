@@ -138,6 +138,14 @@ again whenever a repository is added or removed, however the engine learned of
 it. A repository missing from the index is not watched: an edit in it belongs
 to no repository and is dropped.
 
+`reindex` takes only repositories under a root the watcher watches, and
+returns the ids it took. Any other — one left over from earlier roots, or a
+cached row under a root not watched this run — is one no event can reach, so
+holding it would claim a coverage nothing provides. Roots are canonicalized at
+`start`, as repository paths are, so a root given through a symlink still
+covers what lies under it. The returned list is what the application tells the
+engine is watched.
+
 `IndexHandle` refills the index without requiring the caller to hold a lock
 across an await point.
 

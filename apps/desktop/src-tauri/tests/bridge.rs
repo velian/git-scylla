@@ -728,6 +728,47 @@ fn a_repository_created_after_the_scan_is_watched_like_the_rest() {
     });
 }
 
+#[test]
+fn a_repository_left_under_a_root_no_longer_watched_is_not_watched() {
+    // The index used to take every repository the engine held, so one found
+    // under an earlier root stayed watched after the roots changed: no change
+    // in it could reach the watcher, yet its snapshot never went stale.
+    let tmp = tempfile::tempdir().unwrap();
+    let old = repos(&tmp.path().join("old"), 1);
+    let new = repos(&tmp.path().join("new"), 1);
+    let engine = Config {
+        policy: git_scylla_engine::Policy {
+            max_snapshot_age: std::time::Duration::from_millis(1),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let window = mock_app(engine, Default::default()).1;
+    call(&window, "start_scan", json!({ "roots": [old], "nested": false })).unwrap();
+    eventually("the first root's repository to be watched", || watched(&window, &old, "r0"));
+
+    call(&window, "start_scan", json!({ "roots": [new], "nested": false })).unwrap();
+    eventually("the second root's repository to be watched", || watched(&window, &new, "r0"));
+    assert!(
+        watched(&window, &old, "r0").is_none(),
+        "a repository under a root nobody watches is trusted as watched"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let engine = window.state::<App>().engine.clone();
+    let plan = tauri::async_runtime::block_on(
+        engine.plan(Action::Pull { mode: PullMode::FfOnly }, Selection::All),
+    )
+    .unwrap();
+    let reason = |root: &Path| {
+        let id = row(&window, root, "r0").unwrap()["id"].clone();
+        let id: git_scylla_core::RepoId = serde_json::from_value(id).unwrap();
+        plan.skipped.iter().find(|(s, _)| *s == id).map(|(_, why)| why.clone())
+    };
+    assert_eq!(reason(&old), Some(git_scylla_core::SkipReason::SnapshotStale));
+    assert_eq!(reason(&new), Some(git_scylla_core::SkipReason::NoUpstream));
+}
+
 /// The engine the app starts, as `run()` configures it.
 fn app_engine() -> Config {
     Config { cache: git_scylla_engine::CacheMode::ReadWrite, ..Config::default() }
