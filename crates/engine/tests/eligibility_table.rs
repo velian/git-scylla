@@ -103,6 +103,7 @@ fn code(e: &Eligibility) -> String {
             SkipReason::SnapshotStale => "stale".into(),
             SkipReason::NotSelected => "notsel".into(),
             SkipReason::RefNotFound(_) => "noref".into(),
+            SkipReason::LooksLikeAnOption(_) => "dash".into(),
             SkipReason::NoStash => "nostash".into(),
             SkipReason::NoDefaultBranch => "nodef".into(),
             SkipReason::NotUndoable(_) => "noundo".into(),

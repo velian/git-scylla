@@ -62,6 +62,9 @@ pub fn evaluate(
     now: SystemTime,
     policy: &Policy,
 ) -> Eligibility {
+    if let Some(name) = looks_like_an_option(action) {
+        return Eligibility::Skip(SkipReason::LooksLikeAnOption(name.to_string()));
+    }
     if !matches!(action, Action::Fetch { .. }) {
         if let Some(skip) = untrustworthy(snap, now, policy) {
             return Eligibility::Skip(skip);
@@ -86,6 +89,40 @@ pub fn evaluate(
         }
         Action::DevTag { push, .. } => dev_tag(snap, push.is_some()),
         Action::Custom { .. } => custom(snap),
+    }
+}
+
+/// The first name the user typed that `git` would read as an option.
+///
+/// Each of these is placed in the argument list as it is, so one beginning
+/// with `-` stops being a name: a branch `-D` from `main` is `git branch -D
+/// main`, which deletes `main`. Running arbitrary commands is what `Custom` is
+/// for, behind its own acknowledgement, and the named actions must not be a
+/// second way to do it.
+///
+/// Judged on the action as it will run, so a name a placeholder rendered is
+/// caught as surely as one typed. It is a fact about the action, not the
+/// repository, so it is asked before anything about the snapshot.
+fn looks_like_an_option(action: &Action) -> Option<&str> {
+    let dashed = |name: &str| name.starts_with('-');
+    match action {
+        // `-` alone is git's name for the branch checked out before this one.
+        Action::Checkout { rev, create: false } if rev == "-" => None,
+        Action::Checkout { rev, .. } => dashed(rev).then_some(rev.as_str()),
+        Action::Branch { name, from } => {
+            std::iter::once(name).chain(from).map(String::as_str).find(|n| dashed(n))
+        }
+        Action::Push { set_upstream, .. } => set_upstream.as_deref().filter(|r| dashed(r)),
+        Action::DevTag { push, .. } => push.as_deref().filter(|r| dashed(r)),
+        // A message follows `-m` as its value, and an object id is hex.
+        Action::Commit { .. } | Action::Reset { .. } => None,
+        // Names read from the repository's own refs, not typed by the user.
+        Action::SyncDefault { .. } | Action::CheckoutDefault { .. } => None,
+        Action::Fetch { .. } | Action::Pull { .. } | Action::Stash { .. } | Action::StashPop => {
+            None
+        }
+        // The argument list is the user's own, acknowledged as such.
+        Action::Custom { .. } => None,
     }
 }
 

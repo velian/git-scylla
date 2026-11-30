@@ -24,6 +24,9 @@ pub enum SkipReason {
     SnapshotStale,
     NotSelected,
     RefNotFound(String),
+    /// A name the user typed, as rendered for this repository, starts with `-`
+    /// and so would reach `git` as an option rather than as a name.
+    LooksLikeAnOption(String),
     NoStash,
     NotUndoable(String),
     NoDefaultBranch,
@@ -51,6 +54,9 @@ impl std::fmt::Display for SkipReason {
             SkipReason::SnapshotStale => f.write_str("status is out of date; refresh first"),
             SkipReason::NotSelected => f.write_str("not selected"),
             SkipReason::RefNotFound(r) => write!(f, "no such ref: {r}"),
+            SkipReason::LooksLikeAnOption(name) => {
+                write!(f, "starts with a dash, so git would read it as an option: {name}")
+            }
             SkipReason::NoStash => f.write_str("nothing stashed"),
             SkipReason::NotUndoable(why) => write!(f, "cannot be undone: {why}"),
             SkipReason::NoDefaultBranch => {
@@ -85,6 +91,7 @@ mod tests {
             SkipReason::SnapshotStale,
             SkipReason::NotSelected,
             SkipReason::RefNotFound("refs/heads/nope".into()),
+            SkipReason::LooksLikeAnOption("-D".into()),
             SkipReason::NoStash,
             SkipReason::NotUndoable("a sync cannot be reversed".into()),
             SkipReason::NoDefaultBranch,
@@ -96,7 +103,7 @@ mod tests {
     fn every_variant_is_covered_by_the_test_corpus() {
         let seen: std::collections::HashSet<_> =
             all_reasons().iter().map(std::mem::discriminant).collect();
-        assert_eq!(seen.len(), 19, "SkipReason has a variant with no test coverage");
+        assert_eq!(seen.len(), 20, "SkipReason has a variant with no test coverage");
     }
 
     #[test]

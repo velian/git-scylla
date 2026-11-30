@@ -145,6 +145,11 @@ spawn sites: `GitCommand::new` appears in three registered files and nowhere
 else. The argv a plan sheet shows, the argv a transcript records, and the argv a
 process runs are the same strings.
 
+Names an action carries — a revision, a branch, a remote — go into that argv
+as they are, so one beginning with `-` would be read as an option. `steps()`
+does not guard against it; the engine's gate refuses such an action with
+`SkipReason::LooksLikeAnOption` before it can run.
+
 ```mermaid
 graph LR
     T["Action template"] -->|resolve| R["Action, per repository"]
