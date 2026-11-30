@@ -122,7 +122,9 @@ directory itself. Tests substitute a fake `Probe` and drive planning and
 scheduling with no filesystem at all.
 
 Finding repositories on disk is a separate concern, `git-scylla-discovery`'s
-`Walker`. Running a job's git commands is a third, `git-scylla-exec`'s
+`Walker`. It also reports where it looked — the roots it opened, in canonical
+form, and the directories it could not read — so the engine never resolves a
+path itself to learn that. Running a job's git commands is a third, `git-scylla-exec`'s
 subprocess wrapper, used by `runner`.
 
 ## Modules

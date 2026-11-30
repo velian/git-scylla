@@ -27,12 +27,12 @@ traversal. It has no dependency on `probe`, `exec`, or `store`.
 | Module | Owns |
 | --- | --- |
 | `skip` | Directory-level exclusion: the hard-coded name list, the `.git`-directory test, the iCloud placeholder test |
-| `walk` | `Walker`, `WalkOptions`, `RepoFound`, `DiscoveryError`, and repository classification |
+| `walk` | `Walker`, `WalkOptions`, `Walked`, `RepoFound`, `DiscoveryError`, and repository classification |
 
 ## Walking
 
 ```
-Walker::new(roots).options(opts).walk(tx) -> (count, Vec<DiscoveryError>)
+Walker::new(roots).options(opts).walk(tx) -> Walked { found, roots, errors }
 ```
 
 Results stream through an `UnboundedSender<RepoFound>` as they are found,
@@ -42,6 +42,11 @@ traversal on the calling thread.
 Roots are canonicalized and deduplicated before the walk starts. A root that
 does not resolve becomes a `DiscoveryError::UnusableRoot`; the walk continues
 over whichever roots remain usable.
+
+`Walked::roots` reports those usable roots in the canonical form the walk
+used, so a caller can compare them with the paths it was sent without
+resolving the roots it passed in a second time. The engine needs exactly that
+to know where a scan looked, and it does not touch the filesystem itself.
 
 Each root is classified in a pre-pass, separately from the traversal below it.
 `ignore::WalkBuilder` never calls `filter_entry` for a depth-0 entry, so a root
@@ -123,7 +128,7 @@ enum DiscoveryError {
 ```
 
 An unreadable directory inside a root does not abort the walk; it is
-collected and returned alongside the count. The first 20 are reported
+collected and returned in `Walked::errors`. The first 20 are reported
 individually; beyond that, `MoreUnreadable` reports only a remaining count.
 
 ## Cancellation

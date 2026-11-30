@@ -15,7 +15,7 @@ use git_scylla_core::{
     looks_offline, Action, Batch, BatchId, BatchSummary, FetchHealth, FetchSchedule, Job, JobId,
     JobOrigin, JobState, LogLine, Network, ProbeOutcome, RepoId, RepoSnapshot, Stream,
 };
-use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walker};
+use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walked, Walker};
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest, RefQuery, RefRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -622,7 +622,7 @@ impl Actor {
                 self.serve_cache(&roots);
                 let id = ScanId(self.next_scan);
                 self.next_scan += 1;
-                let walker = Walker::new(roots.clone()).options(WalkOptions {
+                let walker = Walker::new(roots).options(WalkOptions {
                     nested: nested || self.config.nested,
                     max_depth: self.config.max_depth,
                 });
@@ -642,9 +642,9 @@ impl Actor {
                 let (found_tx, mut found_rx) = mpsc::unbounded_channel();
                 let internal = self.internal.clone();
                 let walk = tokio::task::spawn_blocking(move || {
-                    let (_, errors) = walker.walk(found_tx);
-                    let looked = Looked::after(&roots, &errors);
-                    (errors, looked)
+                    let walked = walker.walk(found_tx);
+                    let looked = Looked::after(&walked);
+                    (walked.errors, looked)
                 });
                 tokio::spawn(async move {
                     while let Some(f) = found_rx.recv().await {
@@ -1237,7 +1237,7 @@ impl Actor {
                     return;
                 }
             }
-            let errors = walk.await.map(|(_, errs)| errs).unwrap_or_default();
+            let errors = walk.await.map(|walked| walked.errors).unwrap_or_default();
             // Only a scan removes cached rows, so there is nothing to vouch for.
             let looked = Looked::default();
             let _ = internal.send(Internal::WalkFinished { scan: None, errors, looked }).await;
@@ -1560,29 +1560,22 @@ struct Looked {
 }
 
 impl Looked {
-    /// What a walk over `roots` that reported `errors` vouches for.
-    ///
-    /// Canonicalizes the roots, so it runs on the walk's thread rather than
-    /// the actor's.
-    fn after(roots: &[PathBuf], errors: &[DiscoveryError]) -> Self {
+    /// What a finished walk vouches for.
+    fn after(walked: &Walked) -> Self {
         // Past its limit the walk counts unreadable directories without
         // naming them, and one could be anywhere.
-        if errors.iter().any(|e| matches!(e, DiscoveryError::MoreUnreadable(_))) {
+        if walked.errors.iter().any(|e| matches!(e, DiscoveryError::MoreUnreadable(_))) {
             return Self::default();
         }
-        let roots = roots
-            .iter()
-            .filter(|r| !errors.contains(&DiscoveryError::UnusableRoot(r.to_path_buf())))
-            .filter_map(|r| r.canonicalize().ok())
-            .collect();
-        let unread = errors
+        let unread = walked
+            .errors
             .iter()
             .filter_map(|e| match e {
                 DiscoveryError::Unreadable { path, .. } => Some(path.clone()),
                 _ => None,
             })
             .collect();
-        Self { roots, unread }
+        Self { roots: walked.roots.clone(), unread }
     }
 
     fn covers(&self, path: &Path) -> bool {

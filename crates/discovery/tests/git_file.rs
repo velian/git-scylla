@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 fn kind_of(root: &Path, repo: &Path) -> RepoKind {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_n, errors) = Walker::new(vec![root.to_path_buf()])
+    let errors = Walker::new(vec![root.to_path_buf()])
         .options(WalkOptions { nested: true, max_depth: None })
-        .walk(tx);
+        .walk(tx)
+        .errors;
     assert!(errors.is_empty(), "{errors:?}");
     while let Ok(f) = rx.try_recv() {
         if f.path == repo {

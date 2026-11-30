@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 fn walk(root: &std::path::Path, nested: bool) -> BTreeMap<PathBuf, RepoFound> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_n, fatal) = Walker::new(vec![root.to_path_buf()])
+    let fatal = Walker::new(vec![root.to_path_buf()])
         .options(WalkOptions { nested, max_depth: None })
-        .walk(tx);
+        .walk(tx)
+        .errors;
     assert!(fatal.is_empty(), "{fatal:?}");
     let mut out = BTreeMap::new();
     while let Ok(f) = rx.try_recv() {

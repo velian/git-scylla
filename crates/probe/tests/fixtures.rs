@@ -174,7 +174,7 @@ async fn a_probe_always_reports_the_id_it_was_given() {
     git(&repo, &["init", "-b", "main", "."]);
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_n, fatal) = Walker::new(vec![dir.clone()]).walk(tx);
+    let fatal = Walker::new(vec![dir.clone()]).walk(tx).errors;
     assert!(fatal.is_empty());
     let found = rx.try_recv().expect("discovered");
     let expected = found.id.clone();

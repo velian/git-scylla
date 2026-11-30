@@ -36,6 +36,20 @@ pub struct WalkOptions {
     pub max_depth: Option<usize>,
 }
 
+/// What a walk did: how many repositories it found, which roots it walked,
+/// and what it could not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Walked {
+    /// Repositories found, each also sent as a [`RepoFound`].
+    pub found: usize,
+    /// The roots the walk opened, canonical and deduplicated, as every path
+    /// it emits is. A root it could not resolve is not here but in `errors`
+    /// as [`DiscoveryError::UnusableRoot`].
+    pub roots: Vec<PathBuf>,
+    /// Everything it could not read, a root or a directory below one.
+    pub errors: Vec<DiscoveryError>,
+}
+
 pub struct Walker {
     roots: Vec<PathBuf>,
     opts: WalkOptions,
@@ -65,7 +79,7 @@ impl Walker {
         Arc::clone(&self.stop)
     }
 
-    pub fn walk(&self, tx: UnboundedSender<RepoFound>) -> (usize, Vec<DiscoveryError>) {
+    pub fn walk(&self, tx: UnboundedSender<RepoFound>) -> Walked {
         let mut fatal = Vec::new();
         let mut usable = Vec::new();
         for root in &self.roots {
@@ -75,7 +89,7 @@ impl Walker {
             }
         }
         if usable.is_empty() {
-            return (0, fatal);
+            return Walked { found: 0, roots: usable, errors: fatal };
         }
         usable.sort();
         usable.dedup();
@@ -147,7 +161,7 @@ impl Walker {
         }
 
         let n = *count.lock().expect("discovery state poisoned");
-        (n, fatal)
+        Walked { found: n, roots: usable, errors: fatal }
     }
 }
 
@@ -285,7 +299,7 @@ mod tests {
         opts: WalkOptions,
     ) -> (Vec<RepoFound>, Vec<DiscoveryError>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_n, errors) = Walker::new(vec![root.to_path_buf()]).options(opts).walk(tx);
+        let Walked { errors, .. } = Walker::new(vec![root.to_path_buf()]).options(opts).walk(tx);
         let mut out = Vec::new();
         while let Ok(f) = rx.try_recv() {
             out.push(f);
@@ -358,7 +372,8 @@ mod tests {
         mk_normal(&root);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (n, errors) = Walker::new(vec![root.clone(), root.clone()]).walk(tx);
+        let Walked { found: n, errors, .. } =
+            Walker::new(vec![root.clone(), root.clone()]).walk(tx);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(n, 1);
         let mut found = Vec::new();
@@ -546,16 +561,37 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let walker = Walker::new(vec![root.to_path_buf()]);
         walker.cancel_flag().store(true, Ordering::Relaxed);
-        let (n, fatal) = walker.walk(tx);
+        let Walked { found: n, errors: fatal, .. } = walker.walk(tx);
         assert!(fatal.is_empty());
         assert_eq!(n, 0, "a cancelled walk finds nothing");
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
+    fn the_walk_reports_the_roots_it_walked_in_canonical_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = tmp.path().canonicalize().unwrap().join("work");
+        fs::create_dir_all(&canonical).unwrap();
+        // On macOS the temporary directory itself sits behind `/var` ->
+        // `/private/var`; the `..` makes the point on any platform.
+        let given = tmp.path().join("work").join("..").join("work");
+        assert_ne!(given, canonical);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let walked = Walker::new(vec![given, PathBuf::from("/nope/nope/nope")]).walk(tx);
+        assert_eq!(
+            walked.roots,
+            vec![canonical],
+            "only the root it could open, as found paths are"
+        );
+        assert_eq!(walked.errors, vec![DiscoveryError::UnusableRoot("/nope/nope/nope".into())]);
+    }
+
+    #[test]
     fn a_missing_root_is_reported_not_ignored() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let (n, fatal) = Walker::new(vec![PathBuf::from("/nope/nope/nope")]).walk(tx);
+        let Walked { found: n, errors: fatal, .. } =
+            Walker::new(vec![PathBuf::from("/nope/nope/nope")]).walk(tx);
         assert_eq!(n, 0);
         assert_eq!(fatal.len(), 1);
     }
