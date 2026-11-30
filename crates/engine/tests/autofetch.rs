@@ -5,11 +5,12 @@ use git_scylla_core::{
     RepoId, RepoKind, RepoSnapshot, SkipReason,
 };
 use git_scylla_engine::{
-    Config, Engine, EngineHandle, Event, FetchPolicy, FixedRoute, Plan, Policy, Selection,
+    Config, Engine, EngineHandle, Event, FetchPolicy, FixedRoute, Plan, Policy, Route, Selection,
 };
 use git_scylla_probe::{BoxFuture, Probe, ProbeRequest, RefAnswer, RefError, RefQuery, RefRequest};
 use git_scylla_testkit::{git, hermetic_env};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -389,6 +390,103 @@ async fn shrinking_the_interval_pulls_a_scheduled_fetch_forward() {
         })
         .await,
         "the shrunk interval was not honored until the original 60s interval had passed"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lowering_the_interval_below_the_check_period_takes_effect() {
+    // How often the engine looks for repositories that are due was worked out
+    // from the interval it started with. Lowered well under that, a due
+    // repository has to be fetched at the new pace, not the old one.
+    let tmp = tempfile::tempdir().unwrap();
+    let w = world(tmp.path(), 1);
+    let engine = Engine::start(Config {
+        fetch_tick: Duration::from_secs(60),
+        ..config(Duration::from_secs(60))
+    });
+    let h = engine.handle();
+    h.scan_to_completion(vec![w.repos.clone()], false).await.unwrap();
+
+    w.advance();
+    h.set_fetch_interval(Duration::from_millis(300)).await.unwrap();
+
+    assert!(
+        wait_for(&h, Duration::from_secs(10), |snaps| {
+            snaps[0].upstream.as_ref().and_then(|u| u.behind()) == Some(1)
+        })
+        .await,
+        "the lowered interval was only honoured at the original 60s check period"
+    );
+    engine.shutdown().await;
+}
+
+/// A routing table that counts how often it is asked. Every look for due
+/// repositories asks it once, first thing, so the count is how often the
+/// engine checks.
+#[derive(Debug, Clone, Default)]
+struct CountedRoute(Arc<AtomicUsize>);
+
+impl CountedRoute {
+    fn take(&self) -> usize {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl Route for CountedRoute {
+    fn exists(&self) -> bool {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raising_the_interval_does_not_make_the_engine_check_more_often() {
+    // Checked every 300ms while that is the interval. Raised to a minute, the
+    // checks fall back to the one-second `fetch_tick`: no more often than
+    // before, and not still at the pace of an interval that has gone.
+    let route = CountedRoute::default();
+    let engine = Engine::start(Config {
+        routes: Arc::new(route.clone()),
+        fetch_tick: Duration::from_secs(1),
+        ..config(Duration::from_millis(300))
+    });
+    let h = engine.handle();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(route.take() >= 3, "the engine was not checking at the 300ms interval to begin with");
+
+    h.set_fetch_interval(Duration::from_secs(60)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let checks = route.take();
+    // Three at the one-second tick, and one for a check at the old pace that
+    // may land before the raise is seen.
+    assert!((1..=4).contains(&checks), "{checks} checks in 3s after raising the interval");
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_verdict_is_refreshed_at_the_lowered_pace() {
+    // The verdict is read on every check, so a lowered interval has to bring
+    // it along: a route that goes away is noticed within the new pace, not at
+    // the minute the engine started with.
+    let route = FixedRoute::new(true);
+    let engine = Engine::start(Config {
+        routes: Arc::new(route.clone()),
+        fetch_tick: Duration::from_secs(60),
+        ..config(Duration::from_secs(60))
+    });
+    let h = engine.handle();
+    // The engine checks once as it starts. Past that, the next check at the
+    // old pace is a minute out.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let events = h.subscribe();
+    h.set_fetch_interval(Duration::from_millis(200)).await.unwrap();
+    route.set(false);
+
+    let seen = network_changes(events, Duration::from_secs(3)).await;
+    assert!(
+        seen.iter().any(|n| n.is_down()),
+        "the route going away was not noticed at the lowered interval: {seen:?}"
     );
     engine.shutdown().await;
 }

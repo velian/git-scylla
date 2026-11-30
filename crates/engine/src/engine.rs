@@ -455,12 +455,20 @@ impl Actor {
         let mut accepting = true;
         let mut cache_tick = tokio::time::interval(CACHE_DEBOUNCE);
         cache_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let tick =
-            self.config.fetch_tick.min(self.config.fetch.interval).max(Duration::from_millis(50));
-        let mut fetch_tick = tokio::time::interval(tick);
+        let mut period = self.check_period();
+        let mut fetch_tick = tokio::time::interval(period);
         fetch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             self.pump();
+            // The fetch interval can change under a running engine, and a
+            // period worked out once at start would honour a lowered one only
+            // at the old pace. The new timer starts one period out rather
+            // than at once, so changing the interval is never itself a check.
+            if self.check_period() != period {
+                period = self.check_period();
+                fetch_tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                fetch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            }
             if !accepting && self.is_quiet() {
                 // Last chance to write the cache before exit.
                 self.flush_cache();
@@ -483,6 +491,13 @@ impl Actor {
                 },
             }
         }
+    }
+
+    /// How often to look for repositories that are due: every `fetch_tick`,
+    /// or every fetch interval when that is shorter, since a due repository
+    /// otherwise waits for the next look. Never more often than every 50ms.
+    fn check_period(&self) -> Duration {
+        self.config.fetch_tick.min(self.config.fetch.interval).max(Duration::from_millis(50))
     }
 
     fn is_quiet(&self) -> bool {

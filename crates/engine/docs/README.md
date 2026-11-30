@@ -293,6 +293,13 @@ a slow `git status` does not lift a quarantine or cut a backoff short.
 The fetch scheduler is gated on the first scan having settled: nothing
 fetches until the initial walk of the working set is done.
 
+The engine looks for repositories that are due every `fetch_tick`, or every
+fetch interval when that is shorter, and each look also refreshes the network
+verdict. The pace follows the interval as it is now, not as it was at start:
+lowering it brings the looks closer together, and raising it lets them fall
+back to `fetch_tick`. A changed pace starts one period out, so changing the
+interval is never a look of its own.
+
 ## The startup cache
 
 Unless the cache is `CacheMode::Off`, the first scan serves the previous
