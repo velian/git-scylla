@@ -5,7 +5,6 @@ import type {
   BatchStatusView,
   BatchSummary,
   JobId,
-  JobOrigin,
   JobState,
   LogLine,
   RepoId,
@@ -14,9 +13,12 @@ import type {
 
 export type JobRow = { id: JobId; repo: RepoId; state: JobState };
 
+/**
+ * A batch the user started. Background fetches belong to no batch, so the
+ * drawer never holds one of theirs.
+ */
 export type BatchView = {
   id: BatchId;
-  origin: JobOrigin;
   /** The plan headline the user confirmed. `null` until named. */
   label: string | null;
   /**
@@ -48,11 +50,11 @@ export function apply(state: Drawer, events: UiEvent[], now: number): Drawer {
   let logs = state.logs;
   let changed = false;
 
-  function batchAt(id: BatchId, origin: JobOrigin): number {
+  function batchAt(id: BatchId): number {
     const at = batches.findIndex((b) => b.id === id);
     if (at !== -1) return at;
     batches = [
-      { id, origin, label: null, action: null, firstSeen: now, rows: [], summary: null, line: null },
+      { id, label: null, action: null, firstSeen: now, rows: [], summary: null, line: null },
       ...batches,
     ];
     return 0;
@@ -74,9 +76,9 @@ export function apply(state: Drawer, events: UiEvent[], now: number): Drawer {
     const inner = event.value;
 
     if (inner.type === "JobStateChanged") {
-      const { id, batch, origin, repo, state: jobState } = inner.value;
+      const { id, batch, repo, state: jobState } = inner.value;
       if (batch === null) continue;
-      const at = batchAt(batch, origin);
+      const at = batchAt(batch);
       const b = batches[at];
       const row = b.rows.findIndex((r) => r.id === id);
       const rows =
@@ -111,7 +113,7 @@ export function name(
     return {
       ...state,
       batches: [
-        { id, origin: "User", label, action, firstSeen: now, rows: [], summary: null, line: null },
+        { id, label, action, firstSeen: now, rows: [], summary: null, line: null },
         ...state.batches,
       ],
     };
@@ -149,12 +151,6 @@ export function settle(state: Drawer, id: BatchId, status: BatchStatusView): Dra
       // for will never finish here.
       return { ...state, batches: state.batches.filter((b) => b.id !== id) };
   }
-}
-
-/** Whether a batch belongs on screen: user work always; background work only if it failed. */
-export function visible(batch: BatchView, showBackground: boolean): boolean {
-  if (batch.origin === "User" || showBackground) return true;
-  return batch.rows.some((r) => r.state.type === "Failed");
 }
 
 /** How far along, for the header. Skips count as done. */

@@ -1,7 +1,7 @@
 /** The job drawer: batches as a clickable list, and the raw transcript behind each job. */
 import { useEffect, useState } from "react";
 import { basename } from "./columns";
-import { elapsed, isRunning, progress, stateLabel, visible } from "./jobs";
+import { elapsed, isRunning, progress, stateLabel } from "./jobs";
 import type { BatchView, Drawer as State, JobRow } from "./jobs";
 import type { JobId, LogLine, RepoId } from "./bindings";
 
@@ -22,7 +22,6 @@ export function Drawer({
   onRetry: (batch: BatchView, repo: RepoId) => void;
   onOpenTranscript: (id: JobId) => void;
 }) {
-  const [showBackground, setShowBackground] = useState(false);
   const [selected, setSelected] = useState<JobId | null>(null);
   const [, tick] = useState(0);
   const running = state.batches.some(isRunning);
@@ -31,9 +30,6 @@ export function Drawer({
     const timer = setInterval(() => tick((n) => n + 1), 1000);
     return () => clearInterval(timer);
   }, [running]);
-
-  const shown = state.batches.filter((b) => visible(b, showBackground));
-  const hidden = state.batches.length - shown.length;
 
   function select(id: JobId) {
     const next = selected === id ? null : id;
@@ -49,23 +45,15 @@ export function Drawer({
           Jobs
         </button>
         {!open && state.batches[0] && <Glance batch={state.batches[0]} />}
-        <span className="drawer__spacer" />
-        <label className="drawer__filter">
-          <input
-            type="checkbox"
-            checked={showBackground}
-            onChange={(e) => setShowBackground(e.target.checked)}
-          />
-          Background jobs
-          {hidden > 0 && <span className="muted"> ({hidden} hidden)</span>}
-        </label>
       </header>
 
       {open && (
         <div className="drawer__body">
           <div className="drawer__batches">
-            {shown.length === 0 && <p className="muted drawer__idle">Nothing has run yet.</p>}
-            {shown.map((batch) => (
+            {state.batches.length === 0 && (
+              <p className="muted drawer__idle">Nothing has run yet.</p>
+            )}
+            {state.batches.map((batch) => (
               <Batch
                 key={batch.id}
                 batch={batch}

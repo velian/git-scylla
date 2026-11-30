@@ -793,12 +793,8 @@ tbody tr.is-stale { opacity: 0.55; }
   transform: rotate(90deg);
 }
 
-.drawer__glance,
-.drawer__filter {
-  color: var(--fg-dim);
-}
-
 .drawer__glance {
+  color: var(--fg-dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -806,13 +802,6 @@ tbody tr.is-stale { opacity: 0.55; }
 
 .drawer__spacer {
   flex: 1;
-}
-
-.drawer__filter {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
 }
 
 .drawer__body {

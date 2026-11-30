@@ -11,7 +11,6 @@ import {
   settle,
   stateLabel,
   unsettled,
-  visible,
   type BatchView,
   type Drawer,
 } from "./jobs";
@@ -86,7 +85,7 @@ describe("apply", () => {
   it("meets a batch through its jobs, because that is the only way it can", () => {
     // A user batch's first job events are emitted inside `start_batch`, before it returns an id.
     const state = apply(EMPTY, [job(1, 7, "/a", QUEUED)], NOW);
-    expect(only(state)).toMatchObject({ id: 7, origin: "User", label: null, action: null });
+    expect(only(state)).toMatchObject({ id: 7, label: null, action: null });
     expect(only(state).rows).toEqual([{ id: 1, repo: "/a", state: QUEUED }]);
   });
 
@@ -194,24 +193,6 @@ describe("reload", () => {
 });
 
 // ---- what the drawer shows ---------------------------------------------
-
-describe("visible", () => {
-  const of = (origin: JobOrigin, ...states: JobState[]): BatchView =>
-    only(apply(EMPTY, states.map((s, i) => job(i, 1, `/r${i}`, s, origin)), NOW));
-
-  it("always shows user work", () => {
-    expect(visible(of("User", OK), false)).toBe(true);
-  });
-
-  it("hides background work behind the toggle", () => {
-    expect(visible(of("Background", OK), false)).toBe(false);
-    expect(visible(of("Background", OK), true)).toBe(true);
-  });
-
-  it("shows failed background work regardless", () => {
-    expect(visible(of("Background", OK, FAILED), false)).toBe(true);
-  });
-});
 
 describe("progress", () => {
   it("counts skips as done, because they will not move", () => {

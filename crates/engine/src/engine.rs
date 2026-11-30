@@ -592,7 +592,7 @@ impl Actor {
                     Some(cmd) => self.on_cmd(cmd),
                 },
                 msg = internal_rx.recv() => match msg {
-                    Some(msg) => self.on_internal(msg).await,
+                    Some(msg) => self.on_internal(msg),
                     None => break,
                 },
             }
@@ -1336,7 +1336,7 @@ impl Actor {
         });
     }
 
-    async fn on_internal(&mut self, msg: Internal) {
+    fn on_internal(&mut self, msg: Internal) {
         match msg {
             Internal::Found { scan, found } => {
                 let id = found.id.clone();
