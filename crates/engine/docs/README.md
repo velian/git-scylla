@@ -292,6 +292,13 @@ asked) always proceeds; `Observed` (a filesystem watcher event) is debounced
 to at most one probe per repository per interval. A repository already
 running a job is never re-probed underneath it.
 
+When the watcher reports that its backend lost history
+(`Invalidation::Rescan`), nothing says which repositories changed, so every
+repository the engine holds is owed a `Definite` probe — one each, by the same
+path as any other, so one running a job is probed once the job finishes. No
+discovery walk is started: a repository that appeared while history was lost
+is found by the next scan, not by the rescan.
+
 A probe's answer is stored only for a repository the engine still holds. One
 reported gone while its probe was running stays gone: the answer still counts
 towards any scan that was waiting on it, but it is not stored, not announced,

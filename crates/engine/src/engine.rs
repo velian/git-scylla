@@ -1166,10 +1166,16 @@ impl Actor {
             }
             Invalidation::Gone(ids) => self.remove_repos(ids),
             Invalidation::Discover(path) => self.discover(path),
+            // The backend lost history, so nothing says which repositories
+            // changed: every one the engine holds is owed a definite probe,
+            // through the same path as any other, so one holding a job is
+            // probed once the job finishes. No walk: re-probing is the whole
+            // of what is owed, and a walk per repository would be a walker
+            // apiece to say so.
             Invalidation::Rescan => {
-                let roots: Vec<PathBuf> = self.found.values().map(|f| f.path.clone()).collect();
-                for root in roots {
-                    self.discover(root);
+                let known: Vec<RepoId> = self.found.keys().cloned().collect();
+                for id in &known {
+                    self.request_probe(id);
                 }
             }
         }

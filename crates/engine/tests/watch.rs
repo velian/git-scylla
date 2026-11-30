@@ -602,3 +602,110 @@ async fn coverage_is_per_repository_and_a_newcomer_is_not_covered() {
     assert!(h.snapshot().await.unwrap().iter().all(|s| s.watched));
     engine.shutdown().await;
 }
+
+// ---- the backend losing history -----------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescan_re_probes_every_known_repository_exactly_once() {
+    // The backend cannot say what changed, so every repository the engine
+    // holds is owed a probe: one, not one per anything.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 3);
+    let (probe, per_repo, total) = counting();
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    assert_eq!(total.load(Ordering::SeqCst), 3, "one probe each during the scan");
+
+    h.invalidate(Invalidation::Rescan).await.unwrap();
+    settle(&h).await;
+    engine.shutdown().await;
+
+    let counts = per_repo.lock().unwrap();
+    for snap in &snaps {
+        let n = counts[&snap.id];
+        assert_eq!(n, 2, "{} was probed {n} times, not twice", snap.id.name());
+    }
+    assert_eq!(total.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescan_starts_no_discovery_walk() {
+    // With nested discovery on, a walk rooted at a repository walks its whole
+    // tree. A repository cloned inside a known one after the scan is something
+    // only such a walk could find, so its staying unfound is what shows no
+    // walk ran — the rescan asked for probes and nothing else.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 2);
+    let (probe, per_repo, _) = counting();
+    let engine = Engine::with_probe(Config { nested: true, ..config() }, probe);
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    assert_eq!(snaps.len(), 2);
+
+    let origin = tmp.path().canonicalize().unwrap().join("origin.git");
+    git(&repos.join("r00"), &["clone", origin.to_str().unwrap(), "inner"]);
+    h.invalidate(Invalidation::Rescan).await.unwrap();
+    settle(&h).await;
+
+    let after = h.snapshot().await.unwrap();
+    assert_eq!(
+        after.iter().map(|s| s.id.name()).collect::<Vec<_>>(),
+        vec!["r00", "r01"],
+        "a walk found a repository the rescan was not asked to look for"
+    );
+    let counts = per_repo.lock().unwrap().clone();
+    for snap in &snaps {
+        assert_eq!(counts[&snap.id], 2, "{} was not re-probed", snap.id.name());
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescan_during_a_job_probes_that_repository_once_the_job_finishes() {
+    // A rescan is a definite request like any other: a repository holding a
+    // job is not probed underneath it, and is owed its probe rather than
+    // losing it. The probe after the job covers both.
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 2);
+    let (probe, per_repo, _) = counting();
+    let engine = Engine::with_probe(config(), probe);
+    let h = engine.handle();
+    let snaps = h.scan_to_completion(vec![repos.clone()], false).await.unwrap().snapshots;
+    let (busy, idle) = (snaps[0].id.clone(), snaps[1].id.clone());
+
+    let stall = Action::Custom {
+        args: vec!["-c".into(), "alias.stall=!sh -c 'sleep 2'".into(), "stall".into()],
+        network: false,
+        mutating: true,
+    };
+    let plan = Plan {
+        action: stall.clone(),
+        eligible: vec![(busy.clone(), stall.clone())],
+        skipped: vec![],
+        considered: 1,
+        warning: None,
+    };
+    let mut events = h.subscribe();
+    let batch = h.start_batch(plan, JobOrigin::User).await.unwrap();
+    while !matches!(
+        events.recv().await,
+        Ok(Event::JobStateChanged { state: JobState::Running, .. })
+    ) {}
+
+    h.invalidate(Invalidation::Rescan).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let counts = per_repo.lock().unwrap();
+        assert_eq!(counts[&idle], 2, "the idle repository was not re-probed");
+        assert_eq!(counts[&busy], 1, "the busy repository was probed under its job");
+    }
+
+    while !matches!(events.recv().await, Ok(Event::BatchDone { id, .. }) if id == batch) {}
+    settle(&h).await;
+    engine.shutdown().await;
+
+    let counts = per_repo.lock().unwrap();
+    assert_eq!(counts[&busy], 2, "the busy repository was not probed once, after its job");
+    assert_eq!(counts[&idle], 2);
+}
