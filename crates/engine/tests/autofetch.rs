@@ -4,25 +4,10 @@ use git_scylla_core::{Action, FetchSchedule, JobOrigin, JobState, Network, Outag
 use git_scylla_engine::{
     Config, Engine, EngineHandle, Event, FetchPolicy, FixedRoute, Plan, Policy, Selection,
 };
+use git_scylla_testkit::{git, hermetic_env};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-
-fn git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "F")
-        .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-        .env("GIT_COMMITTER_NAME", "F")
-        .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
 
 struct World {
     dir: PathBuf,
@@ -71,12 +56,7 @@ impl World {
         }
         let mut was = Vec::new();
         for repo in self.paths() {
-            let out = Command::new("git")
-                .args(["remote", "get-url", "origin"])
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            was.push((repo.clone(), String::from_utf8_lossy(&out.stdout).trim().to_string()));
+            was.push((repo.clone(), git(&repo, &["remote", "get-url", "origin"])));
             git(&repo, &["remote", "set-url", "origin", &format!("ext::{}", script.display())]);
         }
         was
@@ -124,14 +104,15 @@ impl World {
 
 fn config(interval: Duration) -> Config {
     Config {
-        extra_env: vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
-            // For `World::go_offline`. Inert for every other test here.
-            ("GIT_CONFIG_COUNT".into(), "1".into()),
-            ("GIT_CONFIG_KEY_0".into(), "protocol.ext.allow".into()),
-            ("GIT_CONFIG_VALUE_0".into(), "always".into()),
-        ],
+        extra_env: hermetic_env()
+            .into_iter()
+            .chain([
+                // For `World::go_offline`. Inert for every other test here.
+                ("GIT_CONFIG_COUNT".into(), "1".into()),
+                ("GIT_CONFIG_KEY_0".into(), "protocol.ext.allow".into()),
+                ("GIT_CONFIG_VALUE_0".into(), "always".into()),
+            ])
+            .collect(),
         probe_timeout: Duration::from_secs(20),
         policy: Policy { max_snapshot_age: Duration::from_secs(86_400), ..Default::default() },
         fetch: FetchPolicy { interval, jitter_pct: 0, ..FetchPolicy::default() },

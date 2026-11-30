@@ -6,5 +6,5 @@ mod git;
 mod set;
 
 pub use expect::{normalize, Expect, FetchExpect, RefExpect, UpstreamExpect};
-pub use git::{Git, GitError};
+pub use git::{git, hermetic_env, try_git, Git, GitError};
 pub use set::{Fixture, FixtureSet};

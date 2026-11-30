@@ -2,25 +2,11 @@
 //!
 //! Local bare repositories throughout, so the suite needs no network.
 
+use git_scylla_testkit::git;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_git-scylla");
-
-fn git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "F")
-        .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-        .env("GIT_COMMITTER_NAME", "F")
-        .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
 
 struct Tree {
     dir: PathBuf,
@@ -68,8 +54,7 @@ fn run(t: &Tree, args: &[&str]) -> Output {
 }
 
 fn head(repo: &Path) -> String {
-    let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(repo).output().unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+    git(repo, &["rev-parse", "HEAD"])
 }
 
 // ---- dry run -----------------------------------------------------------
@@ -378,12 +363,7 @@ fn a_root_that_cannot_be_read_is_a_configuration_error_not_an_empty_result() {
 // ---- the default branch ------------------------------------------------
 
 fn branch_of(repo: &Path) -> String {
-    let out = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+    git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
 #[test]

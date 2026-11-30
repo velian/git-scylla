@@ -6,26 +6,12 @@
 use git_scylla_core::{Action, BatchId, BatchSummary, PullMode};
 use git_scylla_desktop_lib::{command_handler, events::UiEvent, state::App};
 use git_scylla_engine::{Config, Engine, Selection};
+use git_scylla_testkit::git;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::test::mock_builder;
 use tauri::{Manager, WebviewWindow};
-
-fn git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "F")
-        .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-        .env("GIT_COMMITTER_NAME", "F")
-        .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
 
 fn repos(dir: &Path, n: usize) -> PathBuf {
     let root = dir.join("repos");

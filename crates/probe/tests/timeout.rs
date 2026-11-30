@@ -4,8 +4,8 @@
 use git_scylla_core::ProbeOutcome;
 use git_scylla_discovery::RepoFound;
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest};
+use git_scylla_testkit::git;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// A repository whose `git status` sleeps, and which records the fact that it
@@ -16,24 +16,10 @@ use std::time::{Duration, Instant};
 fn slow_repo(dir: &Path, sleep_secs: u32) -> (PathBuf, PathBuf) {
     let repo = dir.join("slow");
     std::fs::create_dir_all(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Fixture")
-            .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Fixture")
-            .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    };
-    git(&["init", "-b", "main", "."]);
+    git(&repo, &["init", "-b", "main", "."]);
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
-    git(&["add", "a.txt"]);
-    git(&["commit", "-m", "c1"]);
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-m", "c1"]);
 
     let marker = dir.join("hook-completed");
     let hook = repo.join("slow-hook.sh");
@@ -44,14 +30,14 @@ fn slow_repo(dir: &Path, sleep_secs: u32) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    git(&repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
     (repo, marker)
 }
 
 fn plain_repo(dir: &Path, name: &str) -> PathBuf {
     let repo = dir.join(name);
     std::fs::create_dir_all(&repo).unwrap();
-    Command::new("git").args(["init", "-b", "main", "."]).current_dir(&repo).output().unwrap();
+    git(&repo, &["init", "-b", "main", "."]);
     repo
 }
 

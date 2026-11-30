@@ -43,6 +43,14 @@ discovered by a scan. `FixtureSet::scan_root` points at `repos/`.
 `HOME`, and every global/system config source disabled. Two fixture runs
 produce byte-identical repositories, on any machine.
 
+Tests that build a few repositories by hand rather than a whole set use the
+free functions beside it: `git` runs one command and panics if it fails,
+`try_git` returns the failure instead, and `hermetic_env` is the same
+environment for an engine's `extra_env`. This is the only place that
+environment is written down; a variable git starts consulting is added here
+once. The `-c` options stay out of `hermetic_env`, because code under test must
+run the repository's hooks.
+
 `Builder` is private. It exposes no fixture-authoring API beyond `build()`;
 every fixture is added by name inside `set.rs`.
 

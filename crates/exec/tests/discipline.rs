@@ -5,6 +5,7 @@
 
 use git_scylla_core::Stream;
 use git_scylla_exec::{GitCommand, Stop};
+use git_scylla_testkit::git;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -13,14 +14,7 @@ use std::time::{Duration, Instant};
 fn repo(dir: &Path) -> PathBuf {
     let repo = dir.join("r");
     std::fs::create_dir_all(&repo).unwrap();
-    let out = std::process::Command::new("git")
-        .args(["init", "-b", "main", "."])
-        .current_dir(&repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    git(&repo, &["init", "-b", "main", "."]);
     repo
 }
 

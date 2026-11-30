@@ -1476,6 +1476,7 @@ dependencies = [
  "git-scylla-core",
  "git-scylla-engine",
  "git-scylla-store",
+ "git-scylla-testkit",
  "git-scylla-watch",
  "serde",
  "serde_json",
@@ -1531,6 +1532,7 @@ name = "git-scylla-exec"
 version = "0.1.0"
 dependencies = [
  "git-scylla-core",
+ "git-scylla-testkit",
  "libc",
  "tempfile",
  "thiserror 2.0.20",

@@ -7,8 +7,8 @@
 
 use git_scylla_core::ProbeOutcome;
 use git_scylla_engine::{Config, Engine, Policy};
+use git_scylla_testkit::{git, hermetic_env};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 static STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -42,21 +42,6 @@ impl Drop for StateDir {
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "F")
-        .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-        .env("GIT_COMMITTER_NAME", "F")
-        .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
-
 /// `n` repositories with one commit each.
 fn repos(dir: &Path, n: usize) -> PathBuf {
     let repos = dir.join("repos");
@@ -75,10 +60,7 @@ fn repos(dir: &Path, n: usize) -> PathBuf {
 
 fn config() -> Config {
     Config {
-        extra_env: vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
-        ],
+        extra_env: hermetic_env(),
         probe_timeout: Duration::from_secs(20),
         policy: Policy { max_snapshot_age: Duration::from_secs(86_400), ..Default::default() },
         cache: git_scylla_engine::CacheMode::ReadWrite,

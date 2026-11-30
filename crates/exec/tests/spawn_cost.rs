@@ -5,6 +5,7 @@
 //! than assuming.
 
 use git_scylla_exec::GitCommand;
+use git_scylla_testkit::git;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -19,14 +20,8 @@ const ARGS: &[&str] =
 fn repo(dir: &Path) -> std::path::PathBuf {
     let repo = dir.join("r");
     std::fs::create_dir_all(&repo).unwrap();
-    for args in [&["init", "-b", "main", "."][..], &["add", "-A"][..]] {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-    }
+    git(&repo, &["init", "-b", "main", "."]);
+    git(&repo, &["add", "-A"]);
     repo
 }
 

@@ -7,7 +7,7 @@
 
 use git_scylla_discovery::{WalkOptions, Walker};
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest, RefAnswer, RefQuery, RefRequest};
-use git_scylla_testkit::{normalize, Fixture, FixtureSet};
+use git_scylla_testkit::{git, normalize, try_git, Fixture, FixtureSet};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -130,18 +130,8 @@ async fn the_scan_does_not_disturb_a_rebase_in_progress() {
     assert!(snap.is_trustworthy(), "{:?}", snap.outcome);
     assert_eq!(snap.op, Some(git_scylla_core::InProgress::Rebase));
 
-    let out = std::process::Command::new("git")
-        .args(["rebase", "--abort"])
-        .current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "the scan left the rebase unfinishable: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let abort = try_git(repo, &["rebase", "--abort"]);
+    assert!(abort.is_ok(), "the scan left the rebase unfinishable: {abort:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -150,28 +140,14 @@ async fn a_scan_never_touches_the_network() {
     let dir = tmp.path().canonicalize().unwrap();
     let repo = dir.join("black-hole");
     std::fs::create_dir_all(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "F")
-            .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-            .env("GIT_COMMITTER_NAME", "F")
-            .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    };
-    git(&["init", "-b", "main", "."]);
+    git(&repo, &["init", "-b", "main", "."]);
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
-    git(&["add", "a.txt"]);
-    git(&["commit", "-m", "c1"]);
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-m", "c1"]);
     // 198.51.100.0/24 is TEST-NET-2: reserved, and guaranteed not to route.
-    git(&["remote", "add", "origin", "https://198.51.100.1/nope.git"]);
-    git(&["config", "branch.main.remote", "origin"]);
-    git(&["config", "branch.main.merge", "refs/heads/main"]);
+    git(&repo, &["remote", "add", "origin", "https://198.51.100.1/nope.git"]);
+    git(&repo, &["config", "branch.main.remote", "origin"]);
+    git(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
 
     let started = Instant::now();
     let probed = probe_all(&dir).await;
@@ -195,13 +171,7 @@ async fn a_probe_always_reports_the_id_it_was_given() {
     let dir = tmp.path().canonicalize().unwrap();
     let repo = dir.join("doomed");
     std::fs::create_dir_all(&repo).unwrap();
-    let out = std::process::Command::new("git")
-        .args(["init", "-b", "main", "."])
-        .current_dir(&repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    git(&repo, &["init", "-b", "main", "."]);
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (_n, fatal) = Walker::new(vec![dir.clone()]).walk(tx);

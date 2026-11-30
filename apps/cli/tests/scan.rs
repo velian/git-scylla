@@ -1,6 +1,7 @@
 //! End-to-end tests of the `scan` verb: the JSON contract, filtering, exit
 //! codes, and the cold-scan performance target.
 
+use git_scylla_testkit::git;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
@@ -22,24 +23,10 @@ fn make_repos(dir: &Path, n: usize) -> Vec<PathBuf> {
         .map(|i| {
             let repo = dir.join(format!("repo{i:03}"));
             std::fs::create_dir_all(&repo).unwrap();
-            let git = |args: &[&str]| {
-                let out = Command::new("git")
-                    .args(args)
-                    .current_dir(&repo)
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                    .env("GIT_AUTHOR_NAME", "F")
-                    .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-                    .env("GIT_COMMITTER_NAME", "F")
-                    .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            };
-            git(&["init", "-b", "main", "."]);
+            git(&repo, &["init", "-b", "main", "."]);
             std::fs::write(repo.join("a.txt"), "a\n").unwrap();
-            git(&["add", "a.txt"]);
-            git(&["commit", "-m", "c1"]);
+            git(&repo, &["add", "a.txt"]);
+            git(&repo, &["commit", "-m", "c1"]);
             if i % 3 == 0 {
                 std::fs::write(repo.join("b.txt"), "b\n").unwrap();
             }

@@ -6,25 +6,9 @@
 
 use git_scylla_core::{explain, Action, FailureKind, JobOrigin, JobState, SkipReason};
 use git_scylla_engine::{Config, Engine, EngineHandle, Event, Plan, Policy, Selection};
+use git_scylla_testkit::{git, hermetic_env, try_git};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
-
-fn git(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "F")
-        .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-        .env("GIT_COMMITTER_NAME", "F")
-        .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 /// `n` repositories with one commit and one modified tracked file.
 fn repos(dir: &Path, n: usize) -> PathBuf {
@@ -45,14 +29,7 @@ fn repos(dir: &Path, n: usize) -> PathBuf {
 
 fn config() -> Config {
     Config {
-        extra_env: vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
-            ("GIT_AUTHOR_NAME".into(), "F".into()),
-            ("GIT_AUTHOR_EMAIL".into(), "f@example.invalid".into()),
-            ("GIT_COMMITTER_NAME".into(), "F".into()),
-            ("GIT_COMMITTER_EMAIL".into(), "f@example.invalid".into()),
-        ],
+        extra_env: hermetic_env(),
         probe_timeout: Duration::from_secs(20),
         policy: Policy { max_snapshot_age: Duration::from_secs(86_400), ..Default::default() },
         ..Default::default()
@@ -206,13 +183,8 @@ async fn a_conflicted_tree_is_refused_a_pop_before_it_is_attempted() {
     git(&repo, &["checkout", "side"]);
     std::fs::write(repo.join("a.txt"), "theirs\n").unwrap();
     git(&repo, &["commit", "-am", "theirs"]);
-    let merge = Command::new("git")
-        .args(["merge", "main"])
-        .current_dir(&repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(!merge.status.success(), "the fixture did not conflict");
+    let merge = try_git(&repo, &["merge", "main"]);
+    assert!(merge.is_err(), "the fixture did not conflict");
 
     let engine = Engine::start(config());
     let h = engine.handle();

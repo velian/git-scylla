@@ -215,29 +215,7 @@ async fn head_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
-    fn git(cwd: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "F")
-            .env("GIT_AUTHOR_EMAIL", "f@example.invalid")
-            .env("GIT_COMMITTER_NAME", "F")
-            .env("GIT_COMMITTER_EMAIL", "f@example.invalid")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn env() -> Vec<(OsString, OsString)> {
-        vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
-        ]
-    }
+    use git_scylla_testkit::{git, hermetic_env};
 
     /// A repository with work stashed and `HEAD` on `main`, standing in for the
     /// state a sync's forward pass leaves behind.
@@ -267,13 +245,7 @@ mod tests {
     }
 
     fn stash_count(repo: &Path) -> usize {
-        let out = Command::new("git")
-            .args(["stash", "list"])
-            .current_dir(repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).lines().count()
+        git(repo, &["stash", "list"]).lines().count()
     }
 
     #[tokio::test]
@@ -290,7 +262,7 @@ mod tests {
             &repo,
             &steps("no-such-branch"),
             Duration::from_secs(10),
-            &env(),
+            &hermetic_env(),
             &mut log,
             &mut runs,
         )
@@ -312,8 +284,15 @@ mod tests {
 
         let mut log = Vec::new();
         let mut runs = Vec::new();
-        compensate(&repo, &steps("main"), Duration::from_secs(10), &env(), &mut log, &mut runs)
-            .await;
+        compensate(
+            &repo,
+            &steps("main"),
+            Duration::from_secs(10),
+            &hermetic_env(),
+            &mut log,
+            &mut runs,
+        )
+        .await;
 
         assert!(runs.iter().all(|r| r.state == StepState::Ok), "{runs:#?}");
         assert_eq!(stash_count(&repo), 0);
