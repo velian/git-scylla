@@ -10,7 +10,7 @@ use git_scylla_testkit::git;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tauri::test::mock_builder;
+use tauri::test::{mock_builder, MockRuntime};
 use tauri::{Manager, WebviewWindow};
 
 fn repos(dir: &Path, n: usize) -> PathBuf {
@@ -55,17 +55,42 @@ fn app() -> WebviewWindow<tauri::test::MockRuntime> {
 fn app_with(
     config: git_scylla_desktop_lib::config::Config,
 ) -> WebviewWindow<tauri::test::MockRuntime> {
-    let app = mock_builder()
-        .invoke_handler(command_handler!())
-        .build(tauri::generate_context!())
-        .expect("mock app");
-    let engine = tauri::async_runtime::block_on(async { Engine::start(Config::default()) });
+    mock_app(Config::default(), config).1
+}
+
+/// The app itself as well as its window, for a test that has to run its
+/// event loop.
+fn mock_app(
+    engine: Config,
+    config: git_scylla_desktop_lib::config::Config,
+) -> (tauri::App<MockRuntime>, WebviewWindow<MockRuntime>) {
+    let mut context = tauri::generate_context!();
+    // The window is made here, not by the event loop starting from the
+    // configuration, so that it exists for a test that never runs the loop.
+    context.config_mut().app.windows.clear();
+    let app = mock_builder().invoke_handler(command_handler!()).build(context).expect("mock app");
+    let engine = tauri::async_runtime::block_on(async { Engine::start(engine) });
     let state = App::new(engine, config);
     // Wired the way `run()` wires it, so the watcher's index is kept current.
     let (handle, watcher) = (state.engine.clone(), std::sync::Arc::clone(&state.watcher));
     app.manage(state);
     git_scylla_desktop_lib::watch::follow_working_set(handle, watcher);
-    tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap()
+    let window =
+        tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    (app, window)
+}
+
+/// Quit the way a person does: the last window goes, and the app's own
+/// event handler sees the exit through. Returns once the event loop has.
+fn quit(app: tauri::App<MockRuntime>) {
+    app.run(|handle, event| {
+        // The window can only be closed once the loop is running, or the mock
+        // runtime removes it without telling anyone.
+        if let tauri::RunEvent::Ready = event {
+            handle.get_webview_window("main").unwrap().destroy().unwrap();
+        }
+        git_scylla_desktop_lib::on_run_event(handle, event);
+    });
 }
 
 fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -674,4 +699,125 @@ fn a_repository_created_after_the_scan_is_watched_like_the_rest() {
         let fresh = row(&window, &root, "fresh")?;
         (fresh["work"]["untracked"] == 1).then_some(())
     });
+}
+
+/// The engine the app starts, as `run()` configures it.
+fn app_engine() -> Config {
+    Config { cache: git_scylla_engine::CacheMode::ReadWrite, ..Config::default() }
+}
+
+/// A `git` alias that ignores `SIGTERM`, sleeping a second at a time, and
+/// leaves `marker` behind if it is still alive five seconds later.
+///
+/// A second at a time because a group `SIGTERM` kills the `sleep` and the
+/// trapping shell falls through to the next one: only `SIGKILL` stops it.
+fn stubborn(dir: &Path, marker: &Path) -> Action {
+    let script = dir.join("stubborn.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ntrap '' TERM\nfor i in 1 2 3 4 5; do sleep 1; done\ntouch \"$1\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Action::Custom {
+        args: vec![
+            "-c".into(),
+            format!("alias.stall=!{} {}", script.display(), marker.display()),
+            "stall".into(),
+        ],
+        // A network job, for the longer deadline: the job's own timeout must
+        // not be what stops it.
+        network: true,
+        mutating: false,
+    }
+}
+
+/// Scan `root`, which holds one repository, start `action` in it, and wait
+/// until it is running.
+fn run_in_flight(window: &WebviewWindow<MockRuntime>, root: &Path, action: Action) {
+    let mut events = window.state::<App>().engine.subscribe();
+    call(window, "start_scan", json!({ "roots": [root], "nested": false })).unwrap();
+    let id = eventually("the repository to be probed", || {
+        let snaps = call(window, "get_snapshot", json!({})).unwrap();
+        snaps.as_array().unwrap().first().map(|s| s["id"].clone())
+    });
+    let plan = json!({
+        "action": action,
+        "eligible": [[id, action]],
+        "skipped": [],
+        "considered": 1,
+        "warning": null,
+    });
+    call(window, "start_batch", json!({ "plan": plan })).expect("start_batch");
+    eventually("the job to be running", || match events.try_recv() {
+        Ok(git_scylla_engine::Event::JobStateChanged {
+            state: git_scylla_core::JobState::Running,
+            ..
+        }) => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn quitting_the_app_leaves_no_git_running() {
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 1);
+    let marker = tmp.path().join("survived");
+    let (app, window) = mock_app(app_engine(), Default::default());
+    run_in_flight(&window, &root, stubborn(tmp.path(), &marker));
+
+    let started = std::time::Instant::now();
+    quit(app);
+    let took = started.elapsed();
+
+    // Past the point the stubborn job would have finished on its own.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    assert!(!marker.exists(), "a git started by the app outlived quitting it");
+    assert!(took < git_scylla_desktop_lib::QUIT_LIMIT, "quitting took {took:?}");
+}
+
+#[test]
+fn quitting_writes_the_startup_cache_as_it_stands() {
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 1);
+    let (app, window) = mock_app(app_engine(), Default::default());
+    call(&window, "start_scan", json!({ "roots": [root], "nested": false })).unwrap();
+    let r0 = eventually("the repository to be probed", || row(&window, &root, "r0"));
+
+    // Well inside the cache's debounce window by the time the app quits.
+    std::fs::write(root.join("r0/new.txt"), "x\n").unwrap();
+    call(&window, "refresh_repo", json!({ "id": r0["id"] })).unwrap();
+    eventually("the edit to be probed", || {
+        (row(&window, &root, "r0")?["work"]["untracked"] == 1).then_some(())
+    });
+    quit(app);
+
+    let cache = git_scylla_store::Cache::load_for(std::slice::from_ref(&root))
+        .expect("quitting wrote no startup cache");
+    assert_eq!(cache.repos.len(), 1);
+    assert_eq!(cache.repos[0].work.untracked, 1, "the cache missed the last edit");
+}
+
+#[test]
+fn quitting_does_not_wait_for_ever_on_the_engine() {
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 1);
+    let marker = tmp.path().join("survived");
+    let window = mock_app(app_engine(), Default::default()).1;
+    run_in_flight(&window, &root, stubborn(tmp.path(), &marker));
+
+    // Shorter than the stubborn job takes to be killed, so the engine is
+    // still waiting for it when the app stops waiting for the engine.
+    let limit = std::time::Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    tauri::async_runtime::block_on(window.state::<App>().shut_down(limit));
+    let took = started.elapsed();
+    assert!(took < limit * 3, "shutting down took {took:?} against a limit of {limit:?}");
 }

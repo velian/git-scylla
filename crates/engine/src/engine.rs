@@ -62,7 +62,7 @@ pub enum Cmd {
     PlanUndo { batch: BatchId, reply: oneshot::Sender<Plan> },
     StartUndo { batch: BatchId, plan: Plan, reply: oneshot::Sender<BatchId> },
     BackgroundJobs { reply: oneshot::Sender<Vec<Job>> },
-    Shutdown,
+    Shutdown { cancel: bool },
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -311,9 +311,26 @@ impl Engine {
         self.handle.clone()
     }
 
+    /// Stop, letting the jobs already running finish first.
     pub async fn shutdown(self) {
+        self.stop(false).await
+    }
+
+    /// Stop, cancelling every job that has not finished: the queued ones never
+    /// start, and the running ones have their process groups killed. What an
+    /// application that is quitting wants, since nobody will be left to read
+    /// what a job that carried on would say.
+    pub async fn cancel_and_shutdown(self) {
+        self.stop(true).await
+    }
+
+    /// Both ways of stopping are the one path through the actor: stop
+    /// accepting commands, wait until nothing is running, write the startup
+    /// cache, exit. `cancel` only changes what the wait is for — process
+    /// groups dying rather than jobs finishing.
+    async fn stop(self, cancel: bool) {
         let Engine { handle, task } = self;
-        let _ = handle.send(Cmd::Shutdown).await;
+        let _ = handle.send(Cmd::Shutdown { cancel }).await;
         drop(handle);
         let _ = task.await;
     }
@@ -365,6 +382,9 @@ struct Actor {
 
     sched: Scheduler,
     held: HashMap<JobId, Permits>,
+    /// The parent of every job's cancellation token, batch or background, so
+    /// that shutting down can cancel all of them at once.
+    stopping: CancellationToken,
     traffic: ProbeTraffic,
 
     /// What the watcher's index holds, as last reported. Per repository,
@@ -409,6 +429,7 @@ impl Actor {
             scans: HashMap::new(),
             sched,
             held: HashMap::new(),
+            stopping: CancellationToken::new(),
             traffic: ProbeTraffic::new(PROBE_INTERVAL),
             watched: HashSet::new(),
             scan_settled: false,
@@ -448,7 +469,11 @@ impl Actor {
                 _ = cache_tick.tick() => self.flush_cache(),
                 _ = fetch_tick.tick(), if accepting => self.fetch_due(),
                 cmd = cmd_rx.recv(), if accepting => match cmd {
-                    Some(Cmd::Shutdown) | None => accepting = false,
+                    Some(Cmd::Shutdown { cancel: true }) => {
+                        accepting = false;
+                        self.cancel_everything();
+                    }
+                    Some(Cmd::Shutdown { cancel: false }) | None => accepting = false,
                     Some(cmd) => self.on_cmd(cmd),
                 },
                 msg = internal_rx.recv() => match msg {
@@ -599,7 +624,7 @@ impl Actor {
                 let _ = reply.send(log);
             }
 
-            Cmd::Shutdown => {}
+            Cmd::Shutdown { .. } => {}
 
             Cmd::PlanUndo { batch, reply } => {
                 let t = self.plan_undo(batch);
@@ -641,7 +666,7 @@ impl Actor {
     fn start_batch(&mut self, plan: Plan, origin: JobOrigin) -> BatchId {
         let id = BatchId(self.next_batch);
         self.next_batch += 1;
-        let cancel = CancellationToken::new();
+        let cancel = self.stopping.child_token();
         let mut job_ids = Vec::new();
 
         for (repo, why) in &plan.skipped {
@@ -1007,6 +1032,20 @@ impl Actor {
         }
     }
 
+    /// Cancel every job, of every batch and none: the running ones through
+    /// their tokens, the queued ones by never launching them.
+    ///
+    /// The cache is written here as well as on exit, so that it holds the
+    /// state at quit even when whoever is waiting for the exit gives up first.
+    fn cancel_everything(&mut self) {
+        self.stopping.cancel();
+        for ticket in self.sched.drain_queued(|_| true) {
+            self.set_job_state(ticket.job, JobState::Cancelled);
+            self.job_settled(ticket.job, &ticket.repo, Settled::NeverLaunched);
+        }
+        self.flush_cache();
+    }
+
     fn alloc_job(&mut self) -> JobId {
         let id = JobId(self.next_job);
         self.next_job += 1;
@@ -1029,7 +1068,7 @@ impl Actor {
                 .batch
                 .and_then(|b| self.batches.get(&b))
                 .map(|b| b.cancel.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| self.stopping.child_token());
 
             self.held.insert(id, launch.permits);
             self.set_job_state(id, JobState::Running);

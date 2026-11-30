@@ -43,7 +43,19 @@ channel and exposes a `broadcast::Receiver<Event>`. Both are cheap to clone;
 the CLI and every GUI window hold their own handle.
 
 `Engine::start` spawns the actor and returns a handle. `Engine::shutdown`
-stops it and waits for in-flight jobs to finish.
+stops it and waits for in-flight jobs to finish. `Engine::cancel_and_shutdown`
+cancels them instead — queued jobs never start, running ones have their
+process groups killed — and is what an application that is quitting wants.
+Both write the startup cache before the actor exits; cancelling also writes it
+the moment it is asked, so a caller that gives up waiting still leaves the
+state at quit behind.
+
+Dropping an `Engine` stops nothing: the actor runs until one of the two is
+called.
+
+Every job's cancellation token is a child of one the actor holds for shutting
+down, a background fetch's as much as a batch's. Cancelling a batch cancels
+its own token; shutting down cancels the parent.
 
 ### Task boundaries
 

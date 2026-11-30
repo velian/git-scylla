@@ -39,7 +39,7 @@ app read and write separate files inside it (`last-run.json`, `config.json`).
 | Module | Owns |
 | --- | --- |
 | [`commands`](../src/commands.rs) | The Tauri command surface — one function per IPC call |
-| [`state`](../src/state.rs) | `App`: the engine handle, the persisted config, the watcher slot |
+| [`state`](../src/state.rs) | `App`: the engine handle, the persisted config, the watcher slot, shutting the engine down |
 | [`events`](../src/events.rs) | Forwarding engine events to the webview, batched |
 | [`menu`](../src/menu.rs) | The native menu bar and its commands |
 | [`watch`](../src/watch.rs) | Starting the filesystem watcher and keeping its index current |
@@ -98,9 +98,9 @@ flowchart LR
         engine["engine: EngineHandle"]
         config["config: Mutex&lt;Config&gt;"]
         watcher["watcher: Arc&lt;tokio Mutex&lt;Option&lt;Watcher&gt;&gt;&gt;"]
-        held["_engine: Engine"]
+        owner["owner: Mutex&lt;Option&lt;Engine&gt;&gt;"]
     end
-    held -.->|"owns the actor,\ndropped on shutdown"| engine
+    owner -.->|"owns the actor,\ntaken by shut_down on quit"| engine
 ```
 
 `App` is Tauri-managed state, built once in `run()`. `config` is a
@@ -111,6 +111,23 @@ cheap way to change what it watches in place. It is a `tokio` mutex, the one
 lock here held across an `.await`: refilling the watcher's index holds it while
 asking the engine, so the index and what the engine is told is watched are
 always the same list.
+
+## Quitting
+
+`run()` hands Tauri `on_run_event`, and on `RunEvent::Exit` it calls
+`App::shut_down`, which takes the `Engine` out of `owner` and calls
+`Engine::cancel_and_shutdown`: every job is cancelled through its process
+group and the startup cache is written before the process ends. Nothing else
+would do it — dropping an `Engine` does not stop the actor, and Tauri ends the
+process without dropping managed state — so without it a `git` mid-fetch
+carries on with nobody reading it, and changes from the cache's last debounce
+window are lost.
+
+The wait is bounded by `QUIT_LIMIT`. Cancelling is bounded already, since a
+process group that ignores `SIGTERM` is sent `SIGKILL`, but the engine also
+waits for things nothing can cancel — a cleanup step, a probe, a slow walk.
+The engine writes the cache as soon as it is asked to stop, so giving up the
+wait loses only what the cancelled jobs would have changed.
 
 ## Events
 
@@ -245,3 +262,7 @@ One test, `the_cli_and_the_gui_plan_the_same_thing`, runs both surfaces over
 one fixture and diffs the rendered plan: the CLI binary directly, and the
 `plan` command through the mock IPC path. The two are asserted identical, not
 merely each internally consistent.
+
+The quitting tests run the mock runtime's event loop with `on_run_event`, and
+close the last window from inside it: the same `ExitRequested` then `Exit` a
+person's quit produces, so what they check is the path the app takes.

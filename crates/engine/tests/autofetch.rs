@@ -851,3 +851,59 @@ async fn a_successful_probe_that_finds_no_remotes_still_disables_fetching() {
 
     assert_eq!(snaps[0].fetch, FetchHealth::disabled());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutting_down_cancelling_kills_a_background_fetch_in_flight() {
+    // A background fetch has no batch, so cancelling batches never reached
+    // it: only the engine's own shutdown can.
+    let tmp = tempfile::tempdir().unwrap();
+    let w = world(tmp.path(), 1);
+    let marker = w.dir.join("survived");
+    // Stands in for the transport: ignores `SIGTERM`, a second at a time so
+    // that only `SIGKILL` stops it, and says so if it lives five seconds.
+    let script = w.dir.join("stubborn.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ntrap '' TERM\nfor i in 1 2 3 4 5; do sleep 1; done\ntouch \"$1\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for repo in w.paths() {
+        let url = format!("ext::{} {}", script.display(), marker.display());
+        git(&repo, &["remote", "set-url", "origin", &url]);
+    }
+
+    let engine = Engine::start(Config {
+        routes: Arc::new(FixedRoute::new(true)),
+        ..config(Duration::from_millis(200))
+    });
+    let h = engine.handle();
+    let mut events = h.subscribe();
+    h.scan_to_completion(vec![w.repos.clone()], false).await.unwrap();
+    let running = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::JobStateChanged {
+                origin: JobOrigin::Background,
+                state: JobState::Running,
+                ..
+            }) = events.recv().await
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(running.is_ok(), "no background fetch started");
+
+    let started = std::time::Instant::now();
+    engine.cancel_and_shutdown().await;
+    let took = started.elapsed();
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!marker.exists(), "a background fetch outlived the engine");
+    assert!(took < Duration::from_secs(10), "stopping took {took:?}");
+}

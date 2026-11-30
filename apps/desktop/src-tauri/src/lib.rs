@@ -86,6 +86,22 @@ pub fn run() {
         })
         .on_menu_event(menu::dispatch)
         .invoke_handler(command_handler!())
-        .run(tauri::generate_context!())
-        .expect("error while running git-scylla");
+        .build(tauri::generate_context!())
+        .expect("error while running git-scylla")
+        .run(on_run_event);
+}
+
+/// The longest quitting waits for the engine to stop.
+pub const QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What the app does as its event loop runs. Only the exit matters: the engine
+/// is shut down before the process ends, since Tauri exits without dropping
+/// anything and a `git` mid-fetch would carry on with nobody reading it.
+pub fn on_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: tauri::RunEvent) {
+    use tauri::Manager;
+    if let tauri::RunEvent::Exit = event {
+        if let Some(state) = app.try_state::<App>() {
+            tauri::async_runtime::block_on(state.shut_down(QUIT_LIMIT));
+        }
+    }
 }
