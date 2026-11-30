@@ -156,15 +156,29 @@ impl std::fmt::Display for PullMode {
 pub struct Step {
     pub argv: Vec<String>,
     pub compensate: Option<Vec<String>>,
+    /// A ref this step must move for its compensation to be owed.
+    ///
+    /// A step that can succeed by doing nothing cannot be undone blindly.
+    /// `git stash push` on a clean tree exits 0 having saved nothing, and the
+    /// `stash pop` that would follow takes whatever was on the stash already.
+    /// When the step leaves this ref where it found it, there is nothing to
+    /// put back and the cleanup pass skips it.
+    pub compensate_if_moved: Option<String>,
 }
 
 impl Step {
     pub fn simple(argv: Vec<String>) -> Self {
-        Self { argv, compensate: None }
+        Self { argv, compensate: None, compensate_if_moved: None }
     }
 
     pub fn with_compensation(argv: Vec<String>, compensate: Vec<String>) -> Self {
-        Self { argv, compensate: Some(compensate) }
+        Self { argv, compensate: Some(compensate), compensate_if_moved: None }
+    }
+
+    /// Owe the compensation only if this step moves `reference`.
+    pub fn if_moved(mut self, reference: &str) -> Self {
+        self.compensate_if_moved = Some(reference.to_string());
+        self
     }
 }
 
@@ -286,10 +300,17 @@ impl Action {
             Action::SyncDefault { mode, plan: Some(p) } => {
                 let mut steps = Vec::with_capacity(3);
                 if p.stash {
-                    steps.push(Step::with_compensation(
-                        vec!["stash".into(), "push".into()],
-                        vec!["stash".into(), "pop".into()],
-                    ));
+                    // Whether to stash was decided from the snapshot the
+                    // plan was resolved from, which may be minutes old by the
+                    // time this runs. A tree cleaned in between makes the push
+                    // a no-op, and the pop is owed only for a push that saved.
+                    steps.push(
+                        Step::with_compensation(
+                            vec!["stash".into(), "push".into()],
+                            vec!["stash".into(), "pop".into()],
+                        )
+                        .if_moved("refs/stash"),
+                    );
                 }
                 if p.default != p.back_to {
                     steps.push(Step::with_compensation(
@@ -502,12 +523,18 @@ mod tests {
 
         assert_eq!(steps[0].argv, ["stash", "push"]);
         assert_eq!(steps[0].compensate.as_deref(), Some(&["stash".to_string(), "pop".into()][..]));
+        assert_eq!(
+            steps[0].compensate_if_moved.as_deref(),
+            Some("refs/stash"),
+            "a pop is owed only for a stash this sync made"
+        );
 
         assert_eq!(steps[1].argv, ["checkout", "main"]);
         assert_eq!(
             steps[1].compensate.as_deref(),
             Some(&["checkout".to_string(), "feature".into()][..])
         );
+        assert_eq!(steps[1].compensate_if_moved, None);
 
         assert_eq!(steps[2].argv, ["pull", "--ff-only", "--no-autostash"]);
         assert_eq!(steps[2].compensate, None);

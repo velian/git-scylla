@@ -138,6 +138,105 @@ async fn a_pull_that_cannot_fast_forward_still_hands_the_repository_back() {
     engine.shutdown().await;
 }
 
+/// Puts the clone's work in progress on the stash, as the user might for a
+/// reason of their own, and leaves a different tracked change in its place so
+/// a sync planned now will stash.
+fn stash_older_work_and_change_something_else(clone: &Path) {
+    git(clone, &["stash", "push", "-m", "put away for later"]);
+    std::fs::write(clone.join("a.txt"), "something else\n").unwrap();
+}
+
+fn stash_messages(repo: &Path) -> Vec<String> {
+    git(repo, &["stash", "list", "--format=%gs"]).lines().map(str::to_string).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_whose_stash_saved_nothing_pops_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, clone) = origin_and_clone(tmp.path(), "r0", "main");
+    stash_older_work_and_change_something_else(&clone);
+    let root = clone.parent().unwrap().to_path_buf();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![root], false).await.unwrap();
+    let plan = h.plan(SYNC, Selection::All).await.unwrap();
+    assert!(plan.render().contains("git stash push"), "{}", plan.render());
+
+    // While the plan waits for confirmation, the change is thrown away.
+    git(&clone, &["checkout", "--", "a.txt"]);
+
+    let jobs = run(&h, plan).await;
+    assert_eq!(jobs[0].state, JobState::Ok, "{:#?}", jobs[0].steps);
+
+    assert_eq!(
+        stash_messages(&clone),
+        ["On feature: put away for later"],
+        "the sync popped a stash it did not make"
+    );
+    assert_eq!(git(&clone, &["status", "--porcelain"]), "");
+    assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+
+    let log = h.job_log(jobs[0].id).await.unwrap();
+    assert!(
+        log.iter().any(|l| l.text.contains("nothing to put back")),
+        "the transcript does not say why nothing was popped: {log:#?}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_did_stash_puts_back_its_own_work_and_no_one_elses() {
+    // The control for the test above: a fix that never pops passes it too.
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, clone) = origin_and_clone(tmp.path(), "r0", "main");
+    stash_older_work_and_change_something_else(&clone);
+    let root = clone.parent().unwrap().to_path_buf();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![root], false).await.unwrap();
+    let jobs = run(&h, h.plan(SYNC, Selection::All).await.unwrap()).await;
+    assert_eq!(jobs[0].state, JobState::Ok, "{:#?}", jobs[0].steps);
+
+    assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+    assert_eq!(std::fs::read_to_string(clone.join("a.txt")).unwrap(), "something else\n");
+    assert_eq!(stash_messages(&clone), ["On feature: put away for later"]);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_fails_part_way_also_pops_only_what_it_stashed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, clone) = origin_and_clone(tmp.path(), "r0", "main");
+    // A local commit on the trunk, so the pull cannot fast-forward.
+    git(&clone, &["stash", "push"]);
+    git(&clone, &["checkout", "main"]);
+    commit(&clone, "local.txt", "diverging\n", "local only");
+    git(&clone, &["checkout", "feature"]);
+    git(&clone, &["stash", "pop"]);
+    stash_older_work_and_change_something_else(&clone);
+    let root = clone.parent().unwrap().to_path_buf();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![root], false).await.unwrap();
+    let plan = h.plan(SYNC, Selection::All).await.unwrap();
+    git(&clone, &["checkout", "--", "a.txt"]);
+
+    let jobs = run(&h, plan).await;
+    assert!(matches!(jobs[0].state, JobState::Failed { .. }), "{:?}", jobs[0].state);
+
+    assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+    assert_eq!(git(&clone, &["status", "--porcelain"]), "");
+    assert_eq!(
+        stash_messages(&clone),
+        ["On feature: put away for later"],
+        "the failed sync popped a stash it did not make"
+    );
+    engine.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_repository_gets_its_own_default_branch_and_the_plan_says_which() {
     let tmp = tempfile::tempdir().unwrap();

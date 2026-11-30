@@ -163,6 +163,13 @@ over the steps that completed. `SyncDefault` is the shape that needs it:
 | Cleanup | `git checkout <back_to>` |
 | Cleanup | `git stash pop` |
 
+A compensation can be made conditional on the step having moved a ref
+(`compensate_if_moved`). The sync's `stash push` carries `refs/stash`: whether
+to stash was decided when the plan was resolved, and a tree cleaned before the
+batch starts makes the push succeed having saved nothing. Popping then would
+take an older stash the user put away for another reason, so a sync puts back
+only what it put away.
+
 Compensation is not undo. Compensation closes what a step opened; undo repairs
 a job that succeeded and should not have.
 

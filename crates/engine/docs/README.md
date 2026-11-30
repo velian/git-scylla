@@ -223,7 +223,10 @@ them one at a time. On the first failure, remaining steps are marked
 `NotRun` rather than attempted. A cleanup pass then runs in reverse over
 whatever completed — a `stash pop` for a `stash push`, a checkout back to the
 original branch — regardless of whether the forward pass succeeded, and is
-not cancellable.
+not cancellable. A step guarded by `compensate_if_moved` has the ref read
+before and after it; if it did not move, its compensation is skipped and the
+transcript says there was nothing to put back. If the ref could not be read,
+the compensation is skipped too and the cleanup counts as failed.
 
 `probe_traffic` tracks, per repository, whether a probe is owed and why:
 `Definite` (the actor knows something changed — a job finished, a command

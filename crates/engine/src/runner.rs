@@ -38,10 +38,10 @@ pub async fn run_job(
     let steps = action.steps();
     let mut runs: Vec<StepRun> = Vec::new();
     let mut failure: Option<JobState> = None;
-    // How much of the forward pass got far enough to owe a cleanup.
-    let mut completed = 0usize;
+    // The part of the forward pass that got far enough to owe a cleanup.
+    let mut completed: Vec<Completed<'_>> = Vec::new();
 
-    for (i, step) in steps.iter().enumerate() {
+    for step in &steps {
         if failure.is_some() {
             // An earlier step failed. `NotRun` rather than `Cancelled`: the
             // distinction is why StepState exists separately from JobState.
@@ -53,6 +53,10 @@ pub async fn run_job(
             });
             continue;
         }
+        let before = match &step.compensate_if_moved {
+            Some(reference) => Some(ref_at(repo, reference, extra_env).await),
+            None => None,
+        };
         let (state, range) =
             run_step(repo, step, per_step_timeout, cancel, extra_env, &mut log).await;
         let failed = !matches!(state, StepState::Ok);
@@ -70,14 +74,25 @@ pub async fn run_job(
                 _ => JobState::Failed { code: -1 },
             });
         } else {
-            completed = i + 1;
+            let owed = match (&step.compensate_if_moved, before) {
+                (None, _) => Owed::Yes,
+                (Some(reference), Some(Ok(before))) => {
+                    match ref_at(repo, reference, extra_env).await {
+                        Ok(after) if after == before => Owed::Unmoved,
+                        Ok(_) => Owed::Yes,
+                        Err(()) => Owed::Unknown,
+                    }
+                }
+                (Some(_), _) => Owed::Unknown,
+            };
+            completed.push(Completed { step, owed });
         }
     }
 
     // Runs after the forward pass regardless of outcome, and outside the loop
     // so the transcript lists every forward step first, then cleanup.
     let before_cleanup = runs.len();
-    compensate(repo, &steps[..completed], per_step_timeout, extra_env, &mut log, &mut runs).await;
+    compensate(repo, &completed, per_step_timeout, extra_env, &mut log, &mut runs).await;
 
     // A cleanup that failed makes the job failed, even if every forward step
     // succeeded.
@@ -132,6 +147,24 @@ async fn run_step(
     }
 }
 
+/// A forward step that completed, and whether its compensation is owed.
+struct Completed<'a> {
+    step: &'a Step,
+    owed: Owed,
+}
+
+/// Whether a step that completed left anything for the cleanup pass to undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    Yes,
+    /// The step left its `compensate_if_moved` ref where it found it: it did
+    /// nothing, so there is nothing to put back.
+    Unmoved,
+    /// The ref could not be read on one side of the step, so whether it
+    /// moved is unknown.
+    Unknown,
+}
+
 /// Run the compensating commands of `completed`, newest first.
 ///
 /// Not cancellable: a cancelled cleanup would leave exactly the half-finished
@@ -140,16 +173,23 @@ async fn run_step(
 /// Stops at the first failure, marking the rest `NotRun`: each compensation
 /// assumes the earlier ones succeeded, so continuing could apply changes
 /// against the wrong state.
+///
+/// A compensation that is not owed is not run, and does not stop the ones
+/// behind it: the step it would undo changed nothing. One whose debt is
+/// unknown is not run either, and counts as failed. Popping a stash the sync
+/// may not have made would apply someone else's work to this branch, while
+/// leaving a stash the sync did make costs the user only a `stash pop` — and
+/// the failure is what tells them to run it.
 async fn compensate(
     repo: &Path,
-    completed: &[Step],
+    completed: &[Completed<'_>],
     timeout: Duration,
     extra_env: &[(OsString, OsString)],
     log: &mut Vec<LogLine>,
     runs: &mut Vec<StepRun>,
 ) {
     let mut stopped = false;
-    for step in completed.iter().rev() {
+    for &Completed { step, owed } in completed.iter().rev() {
         let Some(argv) = &step.compensate else { continue };
         if stopped {
             runs.push(StepRun {
@@ -161,6 +201,41 @@ async fn compensate(
             continue;
         }
         let start = log.len();
+        let moved = step.compensate_if_moved.as_deref().unwrap_or_default();
+        match owed {
+            Owed::Yes => {}
+            Owed::Unmoved => {
+                log.push(LogLine::notice(format!(
+                    "cleanup: nothing to put back, git {} left {moved} where it was; \
+                     not running git {}",
+                    step.argv.join(" "),
+                    argv.join(" ")
+                )));
+                runs.push(StepRun {
+                    step: step.clone(),
+                    pass: Pass::Cleanup,
+                    state: StepState::NotRun,
+                    log: start..log.len(),
+                });
+                continue;
+            }
+            Owed::Unknown => {
+                log.push(LogLine::notice(format!(
+                    "cleanup: could not read {moved} around git {}, so whether it did \
+                     anything is unknown; not running git {}",
+                    step.argv.join(" "),
+                    argv.join(" ")
+                )));
+                stopped = true;
+                runs.push(StepRun {
+                    step: step.clone(),
+                    pass: Pass::Cleanup,
+                    state: StepState::Failed { code: -1 },
+                    log: start..log.len(),
+                });
+                continue;
+            }
+        }
         log.push(LogLine::notice(format!("cleanup: git {}", argv.join(" "))));
         let cmd = GitCommand::new(repo).args(argv).envs(extra_env);
         let state = match cmd.run(Instant::now() + timeout).await {
@@ -186,6 +261,35 @@ async fn compensate(
             state,
             log: start..log.len(),
         });
+    }
+}
+
+/// Where `reference` points: `Ok(None)` when it does not exist, `Err` when
+/// that could not be told.
+///
+/// Not cancellable, unlike `head_of`. This read decides whether a cleanup is
+/// owed, and a cancel landing between a `stash push` and the read after it
+/// would otherwise leave the user's work on the stash for no reason.
+///
+/// A ref that moved to the oid it already had reads as unmoved. Git does that
+/// for a stash identical to the one on top — same tree, parents and second —
+/// and the work then stays on the stash rather than being popped, which loses
+/// nothing.
+async fn ref_at(
+    repo: &Path,
+    reference: &str,
+    extra_env: &[(OsString, OsString)],
+) -> Result<Option<Oid>, ()> {
+    let cmd =
+        GitCommand::new(repo).args(["rev-parse", "-q", "--verify", reference]).envs(extra_env);
+    let out = cmd.capture(Instant::now() + Duration::from_secs(5)).await.map_err(|_| ())?;
+    match out.code {
+        Some(0) => {
+            Oid::parse(String::from_utf8_lossy(&out.stdout).trim()).map(Some).map_err(|_| ())
+        }
+        // `--verify -q` exits 1, silently, for a ref that does not exist.
+        Some(1) => Ok(None),
+        _ => Err(()),
     }
 }
 
@@ -236,12 +340,17 @@ mod tests {
             Step::with_compensation(
                 vec!["stash".into(), "push".into()],
                 vec!["stash".into(), "pop".into()],
-            ),
+            )
+            .if_moved("refs/stash"),
             Step::with_compensation(
                 vec!["checkout".into(), "main".into()],
                 vec!["checkout".into(), back_to.into()],
             ),
         ]
+    }
+
+    fn owed(steps: &[Step]) -> Vec<Completed<'_>> {
+        steps.iter().map(|step| Completed { step, owed: Owed::Yes }).collect()
     }
 
     fn stash_count(repo: &Path) -> usize {
@@ -260,7 +369,7 @@ mod tests {
         let mut runs = Vec::new();
         compensate(
             &repo,
-            &steps("no-such-branch"),
+            &owed(&steps("no-such-branch")),
             Duration::from_secs(10),
             &hermetic_env(),
             &mut log,
@@ -286,7 +395,7 @@ mod tests {
         let mut runs = Vec::new();
         compensate(
             &repo,
-            &steps("main"),
+            &owed(&steps("main")),
             Duration::from_secs(10),
             &hermetic_env(),
             &mut log,
@@ -297,5 +406,35 @@ mod tests {
         assert!(runs.iter().all(|r| r.state == StepState::Ok), "{runs:#?}");
         assert_eq!(stash_count(&repo), 0);
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "work in progress\n");
+    }
+
+    #[tokio::test]
+    async fn a_pop_nobody_can_vouch_for_is_not_run_and_fails_the_cleanup() {
+        // The stash ref could not be read around the push, so the entry on
+        // top may be the user's rather than the sync's.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = stashed_repo(tmp.path());
+        let steps = steps("main");
+        let completed = [
+            Completed { step: &steps[0], owed: Owed::Unknown },
+            Completed { step: &steps[1], owed: Owed::Yes },
+        ];
+
+        let mut log = Vec::new();
+        let mut runs = Vec::new();
+        compensate(
+            &repo,
+            &completed,
+            Duration::from_secs(10),
+            &hermetic_env(),
+            &mut log,
+            &mut runs,
+        )
+        .await;
+
+        assert_eq!(runs[0].state, StepState::Ok, "the switch back is still owed");
+        assert!(matches!(runs[1].state, StepState::Failed { .. }), "{:?}", runs[1].state);
+        assert_eq!(stash_count(&repo), 1, "a stash of unknown origin was popped");
+        assert!(log.iter().any(|l| l.text.contains("could not read refs/stash")), "{log:#?}");
     }
 }
