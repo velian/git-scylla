@@ -387,15 +387,16 @@ impl Engine {
         self.handle.clone()
     }
 
-    /// Stop, letting the jobs already running finish first.
+    /// Stop, letting the jobs and scans already running finish first.
     pub async fn shutdown(self) {
         self.stop(false).await
     }
 
     /// Stop, cancelling every job that has not finished: the queued ones never
-    /// start, and the running ones have their process groups killed. What an
-    /// application that is quitting wants, since nobody will be left to read
-    /// what a job that carried on would say.
+    /// start, and the running ones have their process groups killed. Running
+    /// scans are cancelled too, keeping the cached rows they had not reached.
+    /// What an application that is quitting wants, since nobody will be left
+    /// to read what a job or a scan that carried on would say.
     pub async fn cancel_and_shutdown(self) {
         self.stop(true).await
     }
@@ -403,7 +404,8 @@ impl Engine {
     /// Both ways of stopping are the one path through the actor: stop
     /// accepting commands, wait until nothing is running, write the startup
     /// cache, exit. `cancel` only changes what the wait is for — process
-    /// groups dying rather than jobs finishing.
+    /// groups dying rather than jobs finishing, walks stopping rather than
+    /// running to the end.
     async fn stop(self, cancel: bool) {
         let Engine { handle, task } = self;
         let _ = handle.send(Cmd::Shutdown { cancel }).await;
@@ -1270,12 +1272,18 @@ impl Actor {
     }
 
     /// Cancel every job, of every batch and none: the running ones through
-    /// their tokens, the queued ones by never launching them.
+    /// their tokens, the queued ones by never launching them. Cancel every
+    /// scan too, as `CancelScan` does, or quitting waits out a whole walk.
+    /// A cancelled scan removes no cached row, so the cache keeps every row
+    /// the walk had not reached.
     ///
     /// The cache is written here as well as on exit, so that it holds the
     /// state at quit even when whoever is waiting for the exit gives up first.
     fn cancel_everything(&mut self) {
         self.stopping.cancel();
+        for scan in self.scans.values() {
+            scan.stop.store(true, Ordering::Relaxed);
+        }
         for ticket in self.sched.drain_queued(|_| true) {
             self.set_job_state(ticket.job, JobState::Cancelled);
             self.job_settled(ticket.job, &ticket.repo, Settled::NeverLaunched);

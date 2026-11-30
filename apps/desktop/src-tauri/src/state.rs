@@ -43,12 +43,14 @@ impl App {
     }
 
     /// Stop the engine for good: cancel every job, so that no `git` outlives
-    /// the app, and write the startup cache. A second call does nothing.
+    /// the app, and every scan, so that a long walk does not hold the quit,
+    /// and write the startup cache. A second call does nothing.
     ///
     /// Waits at most `limit`. Cancelling is bounded already, since a process
     /// group that ignores `SIGTERM` is sent `SIGKILL`, but the engine also
     /// waits for things nothing can cancel — a cleanup step, a probe, a walk
-    /// of a slow disk — and none of those is worth holding a quit for. The
+    /// stuck in one read of a slow disk — and none of those is worth holding a
+    /// quit for. The
     /// cache is written before the wait starts, so giving up loses only what
     /// the cancelled jobs would have changed.
     pub async fn shut_down(&self, limit: Duration) {

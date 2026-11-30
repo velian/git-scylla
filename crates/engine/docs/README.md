@@ -43,9 +43,12 @@ channel and exposes a `broadcast::Receiver<Event>`. Both are cheap to clone;
 the CLI and every GUI window hold their own handle.
 
 `Engine::start` spawns the actor and returns a handle. `Engine::shutdown`
-stops it and waits for in-flight jobs to finish. `Engine::cancel_and_shutdown`
-cancels them instead — queued jobs never start, running ones have their
-process groups killed — and is what an application that is quitting wants.
+stops it and waits for in-flight jobs and scans to finish.
+`Engine::cancel_and_shutdown` cancels them instead — queued jobs never start,
+running ones have their process groups killed, and running scans are cancelled
+as `cancel_scan` would — and is what an application that is quitting wants.
+A cancelled scan removes no cached row, so quitting mid-scan keeps the rows
+its walk had not reached.
 Both write the startup cache before the actor exits; cancelling also writes it
 the moment it is asked, so a caller that gives up waiting still leaves the
 state at quit behind.

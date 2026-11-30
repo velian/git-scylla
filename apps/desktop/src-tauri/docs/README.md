@@ -117,7 +117,8 @@ always the same list.
 `run()` hands Tauri `on_run_event`, and on `RunEvent::Exit` it calls
 `App::shut_down`, which takes the `Engine` out of `owner` and calls
 `Engine::cancel_and_shutdown`: every job is cancelled through its process
-group and the startup cache is written before the process ends. Nothing else
+group, every running scan is cancelled — keeping the cached rows its walk had
+not reached — and the startup cache is written before the process ends. Nothing else
 would do it — dropping an `Engine` does not stop the actor, and Tauri ends the
 process without dropping managed state — so without it a `git` mid-fetch
 carries on with nobody reading it, and changes from the cache's last debounce
@@ -125,7 +126,8 @@ window are lost.
 
 The wait is bounded by `QUIT_LIMIT`. Cancelling is bounded already, since a
 process group that ignores `SIGTERM` is sent `SIGKILL`, but the engine also
-waits for things nothing can cancel — a cleanup step, a probe, a slow walk.
+waits for things nothing can cancel — a cleanup step, a probe, a walk stuck
+in one read of a slow disk.
 The engine writes the cache as soon as it is asked to stop, so giving up the
 wait loses only what the cancelled jobs would have changed.
 

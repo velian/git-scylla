@@ -427,6 +427,44 @@ async fn a_directory_the_walk_cannot_read_keeps_the_cached_rows_inside_it() {
     assert_eq!(cached(&roots), vec![root.join("r00"), locked]);
 }
 
+/// `n` empty directories under `dir/pile`, for a walk that takes a while to
+/// get through them.
+fn pile(dir: &Path, n: usize) {
+    for i in 0..n / 100 {
+        for j in 0..100 {
+            std::fs::create_dir_all(dir.join("pile").join(format!("d{i}")).join(format!("e{j}")))
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_during_a_scan_stops_it_and_keeps_the_cached_rows() {
+    let _state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = repos(tmp.path(), 2);
+    let roots = vec![root.clone()];
+    assert_eq!(one_run(roots.clone()).await, 2);
+
+    // A walk that takes a while (about a second here), and a cached row only
+    // a walk that went everywhere could conclude is gone.
+    pile(&root, 40_000);
+    std::fs::remove_dir_all(root.join("r01")).unwrap();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let started = std::time::Instant::now();
+    h.start_scan(roots.clone(), false).await.unwrap();
+    engine.cancel_and_shutdown().await;
+    let took = started.elapsed();
+
+    assert!(took < Duration::from_millis(250), "quitting waited {took:?} for the walk");
+    assert!(
+        cached(&roots).contains(&root.join("r01")),
+        "quitting let the scan finish its walk and remove the cached row"
+    );
+}
+
 fn names(snaps: &[git_scylla_core::RepoSnapshot]) -> Vec<String> {
     snaps.iter().map(|s| s.id.name().to_string()).collect()
 }
