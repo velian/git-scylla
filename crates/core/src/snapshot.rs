@@ -25,6 +25,11 @@ pub struct RepoSnapshot {
     pub remotes: Vec<Remote>,
     pub work: WorkTree,
     pub op: Option<InProgress>,
+    /// Entries on the stash stack this repository can pop from.
+    ///
+    /// The stack is shared by a repository and its linked worktrees, so a
+    /// worktree reports the main repository's count here. What a row *shows*
+    /// is [`Self::own_stashes`].
     pub stashes: u32,
     /// Auto-fetch bookkeeping. Engine-maintained, never probed.
     pub fetch: FetchHealth,
@@ -76,6 +81,19 @@ impl RepoSnapshot {
         now.duration_since(self.probed_at).is_ok_and(|age| age > max_age)
     }
 
+    /// The stash count this repository's row owns: the stack's size on the
+    /// main repository, nothing on a linked worktree.
+    ///
+    /// Showing the shared count on every worktree would read as each having a
+    /// stack of its own. A worktree whose main repository is not a row shows
+    /// nothing either, rather than a count it does not own.
+    pub fn own_stashes(&self) -> u32 {
+        match self.kind {
+            RepoKind::Worktree { .. } => 0,
+            _ => self.stashes,
+        }
+    }
+
     pub fn branch(&self) -> Option<&str> {
         match self.head.as_ref()? {
             Head::Branch(b) | Head::Unborn(b) => Some(b),
@@ -119,8 +137,8 @@ impl RepoSnapshot {
         if self.work.conflicted > 0 {
             parts.push(format!("\u{00d7}{}", self.work.conflicted));
         }
-        if self.stashes > 0 {
-            parts.push(format!("\u{2691}{}", self.stashes));
+        if self.own_stashes() > 0 {
+            parts.push(format!("\u{2691}{}", self.own_stashes()));
         }
         if let Some(op) = self.op {
             parts.push(format!("[{op}]"));
@@ -394,6 +412,16 @@ mod tests {
         s.work = WorkTree { staged: 1, modified: 2, untracked: 4, conflicted: 1 };
         s.stashes = 2;
         assert_eq!(s.status_line(), "\u{2191}3 \u{2193}7 \u{25cf}2 +1 ?4 \u{00d7}1 \u{2691}2");
+    }
+
+    #[test]
+    fn a_worktree_does_not_show_the_stack_it_shares() {
+        let mut s = tracked(Some(AheadBehind { ahead: 0, behind: 0 }));
+        s.stashes = 2;
+        s.kind = RepoKind::Worktree { main: RepoId::from_canonical("/r/main") };
+        assert_eq!(s.status_line(), "");
+        assert_eq!(s.own_stashes(), 0);
+        assert_eq!(s.stashes, 2, "the stack itself is still there to pop from");
     }
 
     #[test]

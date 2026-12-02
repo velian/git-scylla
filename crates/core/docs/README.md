@@ -315,6 +315,10 @@ A `Filter` keeps its source text and serializes as that text. Deserializing
 re-parses, so a malformed expression cannot cross a boundary and become a filter
 that matches nothing. Evaluation is a pure function over a `RepoSnapshot`.
 
+`stashes` counts the stashes a row owns, as the status column does. The stack
+is shared by a repository and its linked worktrees, so it belongs to the main
+repository's row and a worktree counts none (`RepoSnapshot::own_stashes`).
+
 Globs are exact matches, not substring matches: `branch:main` does not select
 `maintenance`. Matching is iterative with backtracking.
 

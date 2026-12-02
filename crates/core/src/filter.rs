@@ -273,7 +273,7 @@ impl Term {
                     CountField::Modified => s.work.modified,
                     CountField::Untracked => s.work.untracked,
                     CountField::Conflicted => s.work.conflicted,
-                    CountField::Stashes => s.stashes,
+                    CountField::Stashes => s.own_stashes(),
                 };
                 cmp.test(lhs, *n)
             }
