@@ -138,10 +138,12 @@ again whenever a repository is added or removed, however the engine learned of
 it. A repository missing from the index is not watched: an edit in it belongs
 to no repository and is dropped.
 
-`reindex` takes only repositories under a root the watcher watches, and
-returns the ids it took. Any other — one left over from earlier roots, or a
-cached row under a root not watched this run — is one no event can reach, so
-holding it would claim a coverage nothing provides. Roots are canonicalized at
+`reindex` indexes every repository it is given, and returns the ids of those
+it covers: the ones under a root the watcher watches, git directories
+included. Any other — one left over from earlier roots, a cached row under a
+root not watched this run, a worktree whose main repository is elsewhere — is
+one some event cannot reach, so counting it would claim a coverage nothing
+provides. It stays in the index for whatever of it a root does hold. Roots are canonicalized at
 `start`, as repository paths are, so a root given through a symlink still
 covers what lies under it. The returned list is what the application tells the
 engine is watched.
@@ -168,11 +170,24 @@ path in. A path in one is attributed before any path match:
 | `<common>/worktrees/<id>/**` | that worktree alone, refs included |
 | `<common>/refs/**`, `packed-refs`, `config`, `logs/refs/**` | every member of the family (`Index::sharing`) |
 | anything else in `<common>` (`HEAD`, `index`, `MERGE_HEAD`, …) | the repository whose own git directory it is, if indexed |
-| `<common>/worktrees/<id>` of a worktree not indexed | nothing |
+| `<common>/worktrees/<id>/**` of a worktree not indexed | `Discover` the main repository, when it is indexed |
 
 `objects/**` and a created `index.lock` are ignored in all of them, as in
 `classify::verdict`. A family whose main repository is not indexed still works:
 its worktrees are credited with their own directories and with shared refs.
+
+That last row is how `git worktree add` becomes a row without a rescan: the
+new entry is written under the main repository's git directory, and
+discovering the main repository reads its worktree list, which names the new
+worktree wherever it is (see `crates/discovery`). A main repository that is
+not indexed is never discovered on its worktrees' account; a new worktree of
+one is still found if it appears under a root, by its `.git`.
+
+Removal is the other way round. `git worktree remove` and `git worktree prune`
+delete `<common>/worktrees/<id>`, and a linked worktree whose own git
+directory is gone is reported `Gone`, alongside the usual rule for a working
+tree that went. That is the only sign of removal a worktree outside every root
+gives.
 
 `reindex` covers a linked worktree only when its git directories are under a
 watched root too. One whose main repository lives outside every root gets no

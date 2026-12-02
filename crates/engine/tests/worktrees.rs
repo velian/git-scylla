@@ -371,3 +371,67 @@ async fn a_change_to_shared_refs_refreshes_every_member() {
     })
     .await;
 }
+
+// ---- the watcher adds and removes worktree rows ------------------------
+
+fn names(snaps: &[RepoSnapshot]) -> Vec<String> {
+    let mut n: Vec<String> = snaps.iter().map(|s| s.id.name().to_string()).collect();
+    n.sort();
+    n
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_worktree_adds_its_row_without_a_rescan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &[]);
+    let outside = tmp.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let h = Engine::start(config()).handle();
+    h.scan_to_completion(vec![root.clone()], false).await.unwrap();
+    let _watcher = watching(&h, &root).await;
+
+    let main = root.join("main");
+    git(&main, &["worktree", "add", ".claude/worktrees/inside", "-b", "inside"]);
+    git(&main, &["worktree", "add", outside.join("far").to_str().unwrap(), "-b", "far"]);
+
+    let snaps =
+        eventually(&h, "both new worktrees are rows", |s| names(s) == ["far", "inside", "main"])
+            .await;
+    let main_id = by_name(&snaps, "main").id.clone();
+    for wt in ["far", "inside"] {
+        assert_eq!(
+            by_name(&snaps, wt).kind,
+            git_scylla_core::RepoKind::Worktree { main: main_id.clone() }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_or_pruning_a_worktree_removes_its_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["near"]);
+    let outside = tmp.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let main = root.join("main");
+    git(&main, &["worktree", "add", outside.join("far").to_str().unwrap(), "-b", "far"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    assert_eq!(names(&snaps), ["far", "main", "near"]);
+    let _watcher = watching(&h, &root).await;
+    let mut events = h.subscribe();
+
+    git(&main, &["worktree", "remove", "../near"]);
+    eventually(&h, "near is gone", |s| names(s) == ["far", "main"]).await;
+    let mut announced = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        if let Event::ReposRemoved(ids) = e {
+            announced.extend(ids.into_iter().map(|id| id.name().to_string()));
+        }
+    }
+    assert_eq!(announced, ["near"]);
+
+    // Deleted by hand where no watcher sees, then pruned.
+    std::fs::remove_dir_all(outside.join("far")).unwrap();
+    git(&main, &["worktree", "prune"]);
+    eventually(&h, "far is gone", |s| names(s) == ["main"]).await;
+}

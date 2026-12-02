@@ -79,7 +79,7 @@ impl Pending {
         }
 
         if let Some(dir) = index.git_dir_of(&obs.path) {
-            self.absorb_git_dir(index, dir, obs);
+            self.absorb_git_dir(index, dir, obs, exists);
             return;
         }
 
@@ -104,7 +104,13 @@ impl Pending {
     /// A linked worktree's own git directory is its alone. In a shared one,
     /// refs and config belong to the whole family, and everything else to the
     /// repository whose own git directory it is.
-    fn absorb_git_dir(&mut self, index: &Index, dir: &Path, obs: &Observed) {
+    fn absorb_git_dir(
+        &mut self,
+        index: &Index,
+        dir: &Path,
+        obs: &Observed,
+        exists: &dyn Fn(&Path) -> bool,
+    ) {
         let Ok(rel) = obs.path.strip_prefix(dir) else { return };
         if classify::verdict(rel, true, obs.change) == Verdict::Ignore {
             return;
@@ -115,8 +121,15 @@ impl Pending {
             self.repos.insert(linked.id.clone());
             return;
         }
-        // A worktree's own directory under one the index does not hold.
+        // A worktree's own directory under one the index does not hold:
+        // `git worktree add` writing a new one. The main repository's worktree
+        // list names it, and discovering the main repository reads that list.
+        // Only a main repository the index holds: one that is not a row is
+        // never added for the sake of its worktrees.
         if classify::starts_with_component(rel, "worktrees") {
+            if let Some(main) = own.filter(|_| exists(&obs.path)) {
+                self.discover.insert(main.path.clone());
+            }
             return;
         }
         if classify::is_shared(rel) {
@@ -145,8 +158,13 @@ impl Pending {
 }
 
 /// Which repositories `path` going away would take with it.
+///
+/// A linked worktree goes with its own git directory too: `git worktree
+/// remove` and `git worktree prune` delete `<common>/worktrees/<id>`, which may
+/// be the only part of it a watcher sees.
 fn vanished(index: &Index, path: &Path, exists: &dyn Fn(&Path) -> bool) -> Vec<RepoId> {
-    let at_or_below: Vec<RepoId> = index.under(path).map(|w| w.id.clone()).collect();
+    let at_or_below: Vec<RepoId> =
+        index.under(path).chain(index.linked_under(path)).map(|w| w.id.clone()).collect();
     if !at_or_below.is_empty() {
         // Robust to backends that omit the removal's event kind.
         return if exists(path) { Vec::new() } else { at_or_below };
@@ -254,24 +272,29 @@ impl Watcher {
         Ok(Self { _backend: backend, roots, index, task })
     }
 
-    /// Replace the path → repository index with those of `repos` under a
-    /// watched root, and return the ones taken.
+    /// Replace the path → repository index with `repos`, and return the ones
+    /// it covers: those whose working tree and git directories are all under
+    /// a watched root.
     ///
-    /// Any other repository is left out: no change in it reaches this
-    /// watcher, so the index holding it would claim a coverage nothing
-    /// provides. The returned list is exactly what the watcher can attribute
-    /// a change to.
+    /// Any other repository is not covered: some change in it cannot reach
+    /// this watcher, so counting it would claim a coverage nothing provides.
+    /// It is indexed all the same, for whatever of it a watched root does
+    /// hold.
     pub fn reindex(&self, repos: impl IntoIterator<Item = Watched>) -> Vec<RepoId> {
         let under_a_root = |p: &Path| self.roots.iter().any(|root| p.starts_with(root));
+        let repos: Vec<Watched> = repos.into_iter().collect();
         // A linked worktree's git directories may be elsewhere: if no change
         // to them can arrive, a commit there would go unseen.
-        let covered: Vec<Watched> = repos
-            .into_iter()
+        let covered = repos
+            .iter()
             .filter(|w| [&w.path, &w.git_dir, &w.common_dir].into_iter().all(|p| under_a_root(p)))
+            .map(|w| w.id.clone())
             .collect();
-        let ids = covered.iter().map(|w| w.id.clone()).collect();
-        self.index_handle().replace(covered);
-        ids
+        // Indexed all the same: a worktree outside every root still has its
+        // own git directory inside its main repository's, and that directory
+        // going away is how its removal is seen.
+        self.index_handle().replace(repos);
+        covered
     }
 
     /// A handle to the index, detached from the watcher.
@@ -565,6 +588,26 @@ mod families {
             [Invalidation::Repos(vec![id("/work/a"), id("/work/b")])]
         );
         assert_eq!(after(&index, &["/work/main/.git/HEAD"]), []);
+    }
+
+    #[test]
+    fn a_new_worktree_under_the_main_repository_asks_to_discover_it() {
+        assert_eq!(
+            after(&family(true), &["/work/main/.git/worktrees/c/HEAD"]),
+            [Invalidation::Discover("/work/main".into())]
+        );
+        assert_eq!(after(&family(false), &["/work/main/.git/worktrees/c/HEAD"]), []);
+    }
+
+    #[test]
+    fn a_worktrees_own_git_directory_going_is_the_worktree_going() {
+        let mut p = Pending::default();
+        p.absorb(
+            &family(true),
+            &Observed::new("/work/main/.git/worktrees/a", Change::Removed),
+            &|_| false,
+        );
+        assert_eq!(p.drain(), [Invalidation::Gone(vec![id("/work/a")])]);
     }
 
     #[test]

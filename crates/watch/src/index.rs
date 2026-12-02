@@ -116,6 +116,11 @@ impl Index {
         self.entries.is_empty()
     }
 
+    /// Every linked worktree whose own git directory is at or below `dir`.
+    pub fn linked_under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Watched> {
+        self.entries.iter().filter(move |e| e.is_linked() && e.git_dir.starts_with(dir))
+    }
+
     /// Every repository at or below `dir`.
     pub fn under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Watched> {
         self.entries.iter().filter(move |e| e.path.starts_with(dir))
