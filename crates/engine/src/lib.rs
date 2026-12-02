@@ -18,8 +18,8 @@ pub use plan::{
     PlanView, RefAnswers, SkipGroup,
 };
 pub use policy::{
-    after_attempt, due, evaluate, jitter, manual_attempt, Attempt, Eligibility, FetchPolicy,
-    Policy, BACKGROUND_FETCH,
+    after_attempt, due, evaluate, family_leaders, jitter, manual_attempt, Attempt, Eligibility,
+    FetchPolicy, Policy, BACKGROUND_FETCH,
 };
 pub use probe_traffic::{ProbeTraffic, Why};
 pub use route::{FixedRoute, KernelRoutes, Route};

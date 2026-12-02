@@ -108,6 +108,9 @@ fn code(e: &Eligibility) -> String {
             SkipReason::NoDefaultBranch => "nodef".into(),
             SkipReason::NotUndoable(_) => "noundo".into(),
             SkipReason::HeadMoved => "moved".into(),
+            // Never produced here: one member per family is a rule across the
+            // rows of a plan, and the table judges each repository alone.
+            SkipReason::FetchedWithFamily(_) => "family".into(),
         },
     }
 }

@@ -38,11 +38,20 @@ pub fn detect_in_progress(per_worktree_dir: &Path) -> Option<InProgress> {
     None
 }
 
+/// When anyone last fetched into this git directory.
+///
+/// `FETCH_HEAD` is per worktree: a fetch in a linked worktree writes
+/// `worktrees/<id>/FETCH_HEAD`, not the main one. The remote refs it moved
+/// are the whole family's, so the newest of them all is every member's.
 pub fn last_fetch(common_dir: &Path) -> Option<SystemTime> {
-    if let Ok(md) = std::fs::metadata(common_dir.join("FETCH_HEAD")) {
-        if let Ok(t) = md.modified() {
-            return Some(t);
-        }
+    let modified = |p: PathBuf| std::fs::metadata(p).ok()?.modified().ok();
+    let linked = std::fs::read_dir(common_dir.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| modified(e.path().join("FETCH_HEAD")));
+    if let Some(t) = modified(common_dir.join("FETCH_HEAD")).into_iter().chain(linked).max() {
+        return Some(t);
     }
     let entries = std::fs::read_dir(common_dir.join("refs/remotes")).ok()?;
     entries.filter_map(Result::ok).filter_map(|e| e.metadata().ok()?.modified().ok()).max()
@@ -97,6 +106,26 @@ mod tests {
         fs::create_dir_all(&wt_git).unwrap();
         fs::write(wt_git.join("commondir"), "../..\n").unwrap();
         assert_eq!(resolve_common_dir(&wt_git), main_git);
+    }
+
+    #[test]
+    fn a_fetch_from_any_worktree_is_the_familys_last_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path();
+        fs::create_dir_all(git.join("worktrees/wt")).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        fs::write(git.join("FETCH_HEAD"), "x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(git.join("FETCH_HEAD"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // `git fetch` in a linked worktree writes that worktree's own FETCH_HEAD.
+        fs::write(git.join("worktrees/wt/FETCH_HEAD"), "x").unwrap();
+        let newer = fs::metadata(git.join("worktrees/wt/FETCH_HEAD")).unwrap().modified().unwrap();
+
+        assert_eq!(last_fetch(git), Some(newer));
     }
 
     #[test]

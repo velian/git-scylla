@@ -1,6 +1,6 @@
 //! Turning "pull everything dirty" into a list the user can read and confirm.
 
-use crate::policy::{evaluate, Eligibility, Policy};
+use crate::policy::{evaluate, family_leaders, Eligibility, Policy};
 use crate::Selection;
 use git_scylla_core::{template, Action, PullMode, RepoId, RepoSnapshot, ResetMode, SkipReason};
 use git_scylla_core::{undoability, Job, JobState, Undoable};
@@ -113,6 +113,7 @@ pub fn plan(
         }
     }
 
+    once_per_family(action, snaps, &mut eligible, &mut skipped);
     let warning = warn_about(action, snaps, &eligible);
     PlanTemplate {
         plan: Plan {
@@ -125,6 +126,33 @@ pub fn plan(
         now,
         policy: policy.clone(),
     }
+}
+
+/// Keep one member of each family where one run serves them all.
+///
+/// A family shares one git directory, so a fetch in any member updates the
+/// remote refs of every member. The member kept is the one [`family_leader`]
+/// names; the others are skipped as served by it.
+fn once_per_family(
+    action: &Action,
+    snaps: &[RepoSnapshot],
+    eligible: &mut Vec<(RepoId, Action)>,
+    skipped: &mut Vec<(RepoId, SkipReason)>,
+) {
+    let why: fn(RepoId) -> SkipReason = match action {
+        Action::Fetch { .. } => SkipReason::FetchedWithFamily,
+        _ => return,
+    };
+    let family_of: HashMap<&RepoId, &RepoId> = snaps.iter().map(|s| (&s.id, s.family())).collect();
+    let leaders =
+        family_leaders(eligible.iter().map(|(id, _)| id), |id| family_of.get(id).copied());
+    eligible.retain(|(id, _)| match family_of.get(id).and_then(|f| leaders.get(*f)) {
+        Some(leader) if leader != id => {
+            skipped.push((id.clone(), why(leader.clone())));
+            false
+        }
+        _ => true,
+    });
 }
 
 /// Refuse before running rather than forty times over.

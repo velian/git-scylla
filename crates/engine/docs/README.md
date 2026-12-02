@@ -286,12 +286,18 @@ flowchart TD
     settle -->|repo free| perrepo -.->|promoted| ready
 ```
 
-Three limits apply at once: one repository runs one job at a time, a global
+Three limits apply at once: one **family** runs one job at a time, a global
 semaphore caps network and local concurrency separately, and a per-host
 semaphore caps concurrent network jobs to the same remote. Permits are
 acquired global-first, host-second, and the global permit is released
 immediately if the host is saturated — the fixed order rules out deadlock
 between the two.
+
+A family is a repository and its linked worktrees, which share one git
+directory; a repository with no worktrees is a family of one. The lock is the
+family's (`Ticket::family`) because two jobs in one git directory race on its
+refs even when they run in different worktrees. `Scheduler::is_busy` still
+answers for the repository itself, and `is_family_busy` for the family.
 
 Each step of a job has a deadline, chosen from its action by
 `Limits::deadline_for` when the actor spawns it. Network actions get a minute.
@@ -352,7 +358,16 @@ once: `due` judges repositories against it, the engine runs it, and the
 desktop app's fetch-now command runs it early.
 
 `due` selects repositories whose schedule has come round and that still pass
-`policy::evaluate` for `BACKGROUND_FETCH`. `after_attempt` advances the
+`policy::evaluate` for `BACKGROUND_FETCH`, one per family: a family shares its
+remote refs, so one fetch is every member's. The member chosen is the one
+`policy::family_leaders` names, its main checkout when that is due, otherwise
+the first by path. A plan that fetches applies the same rule, and skips the
+other members as `SkipReason::FetchedWithFamily`.
+
+The schedule is the family's too. Whichever member fetched, the health the
+attempt produces is keyed by the family (its jitter included) and copied to
+every member the engine holds, and `last_fetch` reads the newest
+`FETCH_HEAD` of the git directory and all its worktrees. `after_attempt` advances the
 schedule after a background attempt. `manual_attempt` resets backoff and
 quarantine before applying the same transition, so a fetch the user asked for
 always starts a clean cycle regardless of the repository's prior failures.

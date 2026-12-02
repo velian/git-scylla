@@ -1,6 +1,6 @@
 //! A repository and its linked worktrees: a family sharing one git directory.
 
-use git_scylla_core::{Action, Filter, JobOrigin, RepoSnapshot};
+use git_scylla_core::{Action, Filter, JobOrigin, JobState, RepoSnapshot, SkipReason};
 use git_scylla_engine::{Config, Engine, EngineHandle, Event, Plan, Policy, Selection};
 use git_scylla_testkit::{git, hermetic_env};
 use std::path::{Path, PathBuf};
@@ -81,4 +81,60 @@ async fn the_stash_count_shows_on_the_main_repository_only() {
     let plan = h.plan(Action::StashPop, only(&snaps, &["wt"])).await.unwrap();
     assert_eq!(plan.eligible.len(), 1, "{:?}", plan.skipped);
     assert_eq!(plan.eligible[0].0.name(), "wt");
+}
+
+// ---- fetch runs once per family ----------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_fetches_each_family_once_from_its_main_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["a-wt", "z-wt"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    let main = by_name(&snaps, "main").id.clone();
+
+    let plan = h.plan(Action::Fetch { prune: true, tags: false }, Selection::All).await.unwrap();
+    let fetched: Vec<_> = plan.eligible.iter().map(|(id, _)| id.name()).collect();
+    assert_eq!(fetched, vec!["main"], "skipped: {:?}", plan.skipped);
+    assert_eq!(plan.skipped.len(), 2, "{:?}", plan.skipped);
+    for (_, why) in &plan.skipped {
+        assert_eq!(*why, SkipReason::FetchedWithFamily(main.clone()));
+    }
+
+    let jobs = run(&h, plan).await;
+    let ran: Vec<_> =
+        jobs.iter().filter(|j| !matches!(j.state, JobState::Skipped { .. })).collect();
+    assert_eq!(ran.len(), 1, "{jobs:?}");
+    assert_eq!(ran[0].state, JobState::Ok, "{:?}", ran[0].log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_main_checkout_the_first_member_by_path_fetches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["a-wt", "z-wt"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+
+    let plan = h
+        .plan(Action::Fetch { prune: true, tags: false }, only(&snaps, &["z-wt", "a-wt"]))
+        .await
+        .unwrap();
+    let fetched: Vec<_> = plan.eligible.iter().map(|(id, _)| id.name()).collect();
+    assert_eq!(fetched, vec!["a-wt"]);
+    assert_eq!(
+        plan.skipped,
+        vec![(
+            by_name(&snaps, "z-wt").id.clone(),
+            SkipReason::FetchedWithFamily(by_name(&snaps, "a-wt").id.clone())
+        )]
+    );
+    let jobs = run(&h, plan).await;
+    assert!(jobs.iter().any(|j| j.state == JobState::Ok), "{jobs:?}");
+
+    // The family shares one schedule: the fetch was every member's.
+    let after = h.snapshot().await.unwrap();
+    let health = |n: &str| by_name(&after, n).fetch.clone();
+    assert!(health("a-wt").last_success.is_some());
+    assert_eq!(health("main"), health("a-wt"));
+    assert_eq!(health("z-wt"), health("a-wt"));
 }

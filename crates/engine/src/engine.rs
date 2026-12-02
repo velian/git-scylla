@@ -724,7 +724,7 @@ impl Actor {
                     .values_mut()
                     .filter_map(|s| match s.fetch.schedule {
                         FetchSchedule::Due(at) => {
-                            let bound = fetch.next_due(&s.id, now);
+                            let bound = fetch.next_due(s.kind.family(&s.id), now);
                             (at > bound).then(|| {
                                 s.fetch.schedule = FetchSchedule::Due(bound);
                                 s.clone()
@@ -1018,7 +1018,10 @@ impl Actor {
         let due: Vec<&RepoSnapshot> = due(now, &snaps, &self.config.fetch, &self.config.policy)
             .into_iter()
             .filter(|repo| {
-                !self.sched.is_busy(repo) && !self.queued_for(repo) && self.found.contains_key(repo)
+                let family = self.family_of(repo);
+                !self.sched.is_family_busy(family)
+                    && !self.queued_for_family(family)
+                    && self.found.contains_key(repo)
             })
             .filter_map(|repo| self.snapshots.get(&repo))
             .collect();
@@ -1051,8 +1054,9 @@ impl Actor {
         self.batches.values().any(|b| b.batch.origin == JobOrigin::User && b.outstanding > 0)
     }
 
-    fn queued_for(&self, repo: &RepoId) -> bool {
-        self.jobs.values().any(|j| j.repo == *repo && !j.state.is_terminal())
+    /// Has any member of `family` a job that has not finished?
+    fn queued_for_family(&self, family: &RepoId) -> bool {
+        self.jobs.values().any(|j| !j.state.is_terminal() && self.family_of(&j.repo) == family)
     }
 
     fn start_background_fetch(&mut self, repo: RepoId) {
@@ -1076,6 +1080,7 @@ impl Actor {
         let ticket = Ticket {
             job: job.id,
             repo: job.repo.clone(),
+            family: self.family_of(&job.repo).clone(),
             host: self.host_of(&job.repo),
             class: job.origin,
             network,
@@ -1111,20 +1116,36 @@ impl Actor {
         }
 
         let Some(snap) = self.snapshots.get(&job.repo) else { return };
+        // The schedule is the family's: one fetch moved every member's remote
+        // refs. Keyed by the family, so it does not depend on which member ran.
+        let family = snap.family().clone();
         // A failure recorded while the machine cannot get out says nothing
         // about this repository, so it is not allowed to spend its budget.
         let health = match (hosted && self.network.is_down(), job.origin) {
             (true, _) => offline_attempt(&snap.fetch, now),
             (false, JobOrigin::User) => {
-                manual_attempt(&snap.fetch, &job.repo, now, outcome, &self.config.fetch)
+                manual_attempt(&snap.fetch, &family, now, outcome, &self.config.fetch)
             }
             (false, JobOrigin::Background) => {
-                after_attempt(&snap.fetch, &job.repo, now, outcome, &self.config.fetch)
+                after_attempt(&snap.fetch, &family, now, outcome, &self.config.fetch)
             }
         };
-        if let Some(snap) = self.snapshots.get_mut(&job.repo) {
-            snap.fetch = health;
-            self.cache_dirty = true;
+        let shared: Vec<RepoSnapshot> = self
+            .snapshots
+            .values_mut()
+            .filter(|s| s.family() == &family)
+            .filter(|s| s.id == job.repo || s.fetch.schedule != FetchSchedule::Disabled)
+            .map(|s| {
+                s.fetch = health.clone();
+                s.clone()
+            })
+            .collect();
+        self.cache_dirty = true;
+        // The member that ran is re-probed and announced anyway; the others
+        // would otherwise show the old fetch until their next probe.
+        let others: Vec<RepoSnapshot> = shared.into_iter().filter(|s| s.id != job.repo).collect();
+        if !others.is_empty() {
+            self.emit(Event::ReposUpserted(others));
         }
     }
 
@@ -1248,6 +1269,12 @@ impl Actor {
         let mut snaps: Vec<RepoSnapshot> = self.snapshots.values().cloned().collect();
         snaps.sort_by(|a, b| a.path.cmp(&b.path));
         snaps
+    }
+
+    /// The family `repo` belongs to, as discovery classified it. A repository
+    /// the engine does not hold is its own.
+    fn family_of<'a>(&'a self, repo: &'a RepoId) -> &'a RepoId {
+        self.found.get(repo).map_or(repo, |f| f.kind.family(repo))
     }
 
     fn host_of(&self, repo: &RepoId) -> Option<String> {

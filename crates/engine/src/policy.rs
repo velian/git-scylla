@@ -16,6 +16,7 @@ use git_scylla_core::{
     RepoSnapshot, SkipReason, SyncPlan,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +470,10 @@ pub fn jitter(id: &RepoId, interval: Duration, pct: u8) -> Duration {
 pub const BACKGROUND_FETCH: Action = Action::Fetch { prune: true, tags: false };
 
 /// The repositories whose background fetch should start now.
+///
+/// One per family: a family shares its remote refs, so one fetch is every
+/// member's, and the member that fetches is the one [`family_leaders`] names
+/// among those due.
 pub fn due(
     now: SystemTime,
     snaps: &[RepoSnapshot],
@@ -478,13 +483,45 @@ pub fn due(
     if !fetch.enabled {
         return Vec::new();
     }
-    snaps
+    let ready: Vec<&RepoSnapshot> = snaps
         .iter()
         .filter(|snap| ready(now, &snap.fetch.schedule))
         // The same `evaluate` a user fetch goes through, not a second copy.
         .filter(|snap| evaluate(&BACKGROUND_FETCH, snap, now, policy).is_eligible())
+        .collect();
+    let family_of: HashMap<&RepoId, &RepoId> = ready.iter().map(|s| (&s.id, s.family())).collect();
+    let leaders = family_leaders(ready.iter().map(|s| &s.id), |id| family_of.get(id).copied());
+    ready
+        .into_iter()
+        .filter(|snap| leaders.get(snap.family()) == Some(&snap.id))
         .map(|snap| snap.id.clone())
         .collect()
+}
+
+/// The member of each family, among `members`, that acts for the family: its
+/// main checkout when that is one of them, otherwise the first by path.
+///
+/// Keyed by family. A member whose family `family_of` cannot name leads
+/// nothing and is left out.
+pub fn family_leaders<'a>(
+    members: impl IntoIterator<Item = &'a RepoId>,
+    family_of: impl Fn(&RepoId) -> Option<&'a RepoId>,
+) -> HashMap<RepoId, RepoId> {
+    let mut leaders: HashMap<RepoId, RepoId> = HashMap::new();
+    for id in members {
+        let Some(family) = family_of(id) else { continue };
+        let better = |current: &RepoId| {
+            let main = |r: &RepoId| r == family;
+            main(id) || (!main(current) && id < current)
+        };
+        match leaders.get(family) {
+            Some(current) if !better(current) => {}
+            _ => {
+                leaders.insert(family.clone(), id.clone());
+            }
+        }
+    }
+    leaders
 }
 
 fn ready(now: SystemTime, schedule: &FetchSchedule) -> bool {
@@ -1268,6 +1305,24 @@ mod fetch_schedule {
     fn the_off_switch_stops_everything() {
         let off = FetchPolicy { enabled: false, ..Default::default() };
         assert!(due(at(0), &[repo("a")], &off, &Policy::default()).is_empty());
+    }
+
+    #[test]
+    fn a_family_is_due_once_and_its_main_checkout_fetches_for_it() {
+        let worktree = |name: &str, main: &str| {
+            let mut s = repo(name);
+            s.kind = RepoKind::Worktree { main: RepoId::from_canonical(format!("/work/{main}")) };
+            s
+        };
+        let snaps =
+            [worktree("a-wt", "main"), repo("main"), worktree("z-wt", "main"), repo("other")];
+        assert_eq!(due_at(0, &snaps), ["main", "other"]);
+
+        // Without the main checkout due, the first member by path goes.
+        let mut main = repo("main");
+        main.fetch.schedule = FetchSchedule::Due(at(600));
+        let snaps = [worktree("z-wt", "main"), main, worktree("a-wt", "main")];
+        assert_eq!(due_at(0, &snaps), ["a-wt"]);
     }
 
     #[test]

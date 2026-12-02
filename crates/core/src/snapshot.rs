@@ -94,6 +94,12 @@ impl RepoSnapshot {
         }
     }
 
+    /// The repository whose git directory this one shares: see
+    /// [`RepoKind::family`].
+    pub fn family(&self) -> &RepoId {
+        self.kind.family(&self.id)
+    }
+
     pub fn branch(&self) -> Option<&str> {
         match self.head.as_ref()? {
             Head::Branch(b) | Head::Unborn(b) => Some(b),
@@ -246,6 +252,18 @@ impl RepoKind {
     /// Does this kind have a working tree whose state is meaningful?
     pub fn has_worktree(&self) -> bool {
         !matches!(self, RepoKind::Bare)
+    }
+
+    /// The key of the **family** the repository `id` of this kind belongs to.
+    ///
+    /// A main repository and its linked worktrees share one git common
+    /// directory: refs, remotes, config, stash and objects. A worktree's
+    /// family is its main repository; any other repository is its own.
+    pub fn family<'a>(&'a self, id: &'a RepoId) -> &'a RepoId {
+        match self {
+            RepoKind::Worktree { main } => main,
+            RepoKind::Normal | RepoKind::Bare | RepoKind::Submodule { .. } => id,
+        }
     }
 }
 

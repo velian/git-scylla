@@ -2,8 +2,10 @@
 //!
 //! Three constraints, satisfied together without deadlocking each other:
 //!
-//! * **One job per repository, ever.** Two concurrent `git` processes in one
-//!   repository contend for `index.lock`.
+//! * **One job per family, ever.** Two concurrent `git` processes in one
+//!   repository contend for `index.lock`, and a repository and its linked
+//!   worktrees share one git directory: two fetches into it at once race on
+//!   its refs. A repository with no worktrees is a family of one.
 //! * **Global concurrency**, separately for network and local work.
 //! * **Per-host concurrency** for network work, so many fetches against one
 //!   host do not invite rate limiting or SSH `MaxSessions` refusals.
@@ -95,6 +97,9 @@ impl Default for Limits {
 pub struct Ticket {
     pub job: JobId,
     pub repo: RepoId,
+    /// The lock this job holds while it runs: the repository's family (see
+    /// `RepoKind::family`), so no two jobs share a git directory at once.
+    pub family: RepoId,
     /// Bucket key for the per-host cap. `None` shares one bucket: a path
     /// remote and an unparseable URL contend with each other and nothing else.
     pub host: Option<String>,
@@ -129,9 +134,12 @@ pub struct Scheduler {
     hosts: HashMap<Option<String>, Arc<Semaphore>>,
     /// Ready to run, in arrival order, one queue per priority class.
     ready: [VecDeque<Ticket>; 2],
-    /// Waiting only because their repository is busy.
+    /// Waiting only because their family is busy, keyed by family.
     per_repo: HashMap<RepoId, VecDeque<Ticket>>,
+    /// Families with a job in flight.
     busy: HashSet<RepoId>,
+    /// Repositories with a job in flight, and the family each one holds.
+    running: HashMap<RepoId, RepoId>,
 }
 
 fn class_index(class: JobOrigin) -> usize {
@@ -150,6 +158,7 @@ impl Scheduler {
             ready: [VecDeque::new(), VecDeque::new()],
             per_repo: HashMap::new(),
             busy: HashSet::new(),
+            running: HashMap::new(),
             limits,
         }
     }
@@ -158,13 +167,13 @@ impl Scheduler {
         &self.limits
     }
 
-    /// Accept a job. If its repository already has something in flight, the
-    /// job goes to that repository's own queue instead of `ready` — making
-    /// per-repository serialization a property of the data structure, not a
+    /// Accept a job. If its family already has something in flight, the job
+    /// goes to that family's own queue instead of `ready` — making
+    /// per-family serialization a property of the data structure, not a
     /// check someone could forget.
     pub fn enqueue(&mut self, ticket: Ticket) {
-        if self.busy.contains(&ticket.repo) {
-            self.per_repo.entry(ticket.repo.clone()).or_default().push_back(ticket);
+        if self.busy.contains(&ticket.family) {
+            self.per_repo.entry(ticket.family.clone()).or_default().push_back(ticket);
         } else {
             self.ready[class_index(ticket.class)].push_back(ticket);
         }
@@ -179,13 +188,14 @@ impl Scheduler {
             let mut deferred = VecDeque::new();
             while let Some(ticket) = self.ready[class].pop_front() {
                 // May have gone busy since it was queued.
-                if self.busy.contains(&ticket.repo) {
-                    self.per_repo.entry(ticket.repo.clone()).or_default().push_back(ticket);
+                if self.busy.contains(&ticket.family) {
+                    self.per_repo.entry(ticket.family.clone()).or_default().push_back(ticket);
                     continue;
                 }
                 match self.acquire(&ticket) {
                     Some(permits) => {
-                        self.busy.insert(ticket.repo.clone());
+                        self.busy.insert(ticket.family.clone());
+                        self.running.insert(ticket.repo.clone(), ticket.family.clone());
                         launched.push(Launch {
                             job: ticket.job,
                             repo: ticket.repo.clone(),
@@ -220,17 +230,18 @@ impl Scheduler {
         }
     }
 
-    /// A job finished. Releases its repository and promotes the next job
-    /// queued against it, if any. The caller must drop the job's [`Permits`]
-    /// first, or freed capacity won't be visible until the next pump.
+    /// A job finished. Releases its family and promotes the next job queued
+    /// against it, if any. The caller must drop the job's [`Permits`] first,
+    /// or freed capacity won't be visible until the next pump.
     pub fn finished(&mut self, repo: &RepoId) {
-        self.busy.remove(repo);
-        if let Some(queue) = self.per_repo.get_mut(repo) {
+        let Some(family) = self.running.remove(repo) else { return };
+        self.busy.remove(&family);
+        if let Some(queue) = self.per_repo.get_mut(&family) {
             if let Some(next) = queue.pop_front() {
                 self.ready[class_index(next.class)].push_back(next);
             }
             if queue.is_empty() {
-                self.per_repo.remove(repo);
+                self.per_repo.remove(&family);
             }
         }
     }
@@ -266,8 +277,14 @@ impl Scheduler {
         removed
     }
 
+    /// Has this repository itself a job in flight?
     pub fn is_busy(&self, repo: &RepoId) -> bool {
-        self.busy.contains(repo)
+        self.running.contains_key(repo)
+    }
+
+    /// Has any member of this family a job in flight?
+    pub fn is_family_busy(&self, family: &RepoId) -> bool {
+        self.busy.contains(family)
     }
 
     pub fn queued(&self) -> usize {
@@ -276,7 +293,7 @@ impl Scheduler {
     }
 
     pub fn in_flight(&self) -> usize {
-        self.busy.len()
+        self.running.len()
     }
 
     pub fn is_idle(&self) -> bool {
@@ -296,6 +313,7 @@ mod tests {
         Ticket {
             job: JobId(job),
             repo: repo(r),
+            family: repo(r),
             host: host.map(str::to_string),
             class: JobOrigin::User,
             network: true,
@@ -306,6 +324,7 @@ mod tests {
         Ticket {
             job: JobId(job),
             repo: repo(r),
+            family: repo(r),
             host: None,
             class: JobOrigin::User,
             network: false,
@@ -425,6 +444,29 @@ mod tests {
         drop(second);
         s.finished(&repo(1));
         assert_eq!(s.launchable()[0].job, JobId(3));
+    }
+
+    #[test]
+    fn two_members_of_one_family_never_run_together() {
+        // A worktree shares its main repository's git directory, so two
+        // fetches into it at once would race on its refs.
+        let mut s = Scheduler::new(limits(8, 8));
+        let in_family = |job, r| Ticket { family: repo(1), ..net(job, r, Some("h")) };
+        s.enqueue(in_family(1, 1));
+        s.enqueue(in_family(2, 2));
+        s.enqueue(net(3, 3, Some("h")));
+
+        let first: Vec<u64> = s.launchable().iter().map(|l| l.job.0).collect();
+        assert_eq!(first, vec![1, 3], "another family is not held up");
+        assert!(s.is_busy(&repo(1)));
+        assert!(!s.is_busy(&repo(2)), "the worktree itself is not running anything");
+        assert!(s.is_family_busy(&repo(1)));
+
+        s.finished(&repo(1));
+        let second: Vec<u64> = s.launchable().iter().map(|l| l.job.0).collect();
+        assert_eq!(second, vec![2]);
+        s.finished(&repo(2));
+        assert!(!s.is_family_busy(&repo(1)));
     }
 
     #[test]

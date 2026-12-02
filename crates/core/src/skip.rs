@@ -1,4 +1,4 @@
-use crate::InProgress;
+use crate::{InProgress, RepoId};
 use serde::{Deserialize, Serialize};
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -31,6 +31,9 @@ pub enum SkipReason {
     NotUndoable(String),
     NoDefaultBranch,
     HeadMoved,
+    /// Another member of this repository's family fetches in this plan, and a
+    /// family shares one set of remote refs, so that one fetch is this one's.
+    FetchedWithFamily(RepoId),
 }
 
 impl std::fmt::Display for SkipReason {
@@ -65,6 +68,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::HeadMoved => {
                 f.write_str("HEAD moved after the job; undoing would discard newer work")
             }
+            SkipReason::FetchedWithFamily(by) => write!(f, "fetched together with {by}"),
         }
     }
 }
@@ -96,6 +100,7 @@ mod tests {
             SkipReason::NotUndoable("a sync cannot be reversed".into()),
             SkipReason::NoDefaultBranch,
             SkipReason::HeadMoved,
+            SkipReason::FetchedWithFamily(RepoId::from_canonical("/r/main")),
         ]
     }
 
@@ -103,7 +108,7 @@ mod tests {
     fn every_variant_is_covered_by_the_test_corpus() {
         let seen: std::collections::HashSet<_> =
             all_reasons().iter().map(std::mem::discriminant).collect();
-        assert_eq!(seen.len(), 20, "SkipReason has a variant with no test coverage");
+        assert_eq!(seen.len(), 21, "SkipReason has a variant with no test coverage");
     }
 
     #[test]

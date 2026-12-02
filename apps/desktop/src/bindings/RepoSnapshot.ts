@@ -31,7 +31,15 @@ head_oid: Oid | null, upstream: Upstream | null,
  * Fetchable targets. `Remote::host` is the per-host concurrency bucket key
  * for automatic fetching.
  */
-remotes: Array<Remote>, work: WorkTree, op: InProgress | null, stashes: number, 
+remotes: Array<Remote>, work: WorkTree, op: InProgress | null, 
+/**
+ * Entries on the stash stack this repository can pop from.
+ *
+ * The stack is shared by a repository and its linked worktrees, so a
+ * worktree reports the main repository's count here. What a row *shows*
+ * is [`Self::own_stashes`].
+ */
+stashes: number, 
 /**
  * Auto-fetch bookkeeping. Engine-maintained, never probed.
  */
