@@ -46,6 +46,8 @@ macro_rules! command_handler {
             $crate::commands::remove_custom,
             $crate::commands::acknowledge_custom,
             $crate::commands::set_fetch_interval,
+            $crate::commands::set_worktrees_start,
+            $crate::commands::set_collapsed,
             $crate::commands::fetch_now,
             $crate::commands::set_has_selection,
         ]

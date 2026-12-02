@@ -34,6 +34,7 @@ know it exists, and vice versa.
 | [`jobs.ts`](../jobs.ts) | The drawer's state: batches and jobs, folded from events |
 | [`guard.ts`](../guard.ts) | Whether a guarded plan may be confirmed yet |
 | [`columns.ts`](../columns.ts) | Grid column ordering and sorting |
+| [`families.ts`](../families.ts) | Worktrees under their parent: grouping, family order, dimmed parents, collapse |
 | [`Grid.tsx`](../Grid.tsx) | The repository table |
 | [`ActionBar.tsx`](../ActionBar.tsx) | Buttons and menus that propose actions |
 | [`Compose.tsx`](../Compose.tsx) | Small forms for actions that need input first |
@@ -132,8 +133,35 @@ flowchart LR
     input["filter text"] -->|"debounced, 120ms"| query
     query -->|"engine.selectRepos(expr)"| ids["RepoId[]"]
     ids --> matching["matching: Set&lt;RepoId&gt;"]
-    matching --> shown["shown = repos.filter(matching.has)"]
+    matching --> lines["arrange(repos, matching, sort, isCollapsed)"]
 ```
+
+## Worktrees
+
+A repository's linked worktrees are child rows under its own row, the
+parent; together they are a family. `families.arrange` is the pure function
+from rows, the filter's matches, the sort and the collapse state to the lines
+`Grid` draws, so all of this is tested without a DOM (`families.test.ts`):
+
+- A family sorts as one unit: by its most urgent member when sorting by
+  badge, by the parent otherwise, with its worktrees ordered among
+  themselves by the same column.
+- The filter matches each row on its own. A matching worktree brings its
+  parent in **dimmed**: context only, never selectable, never in a plan. A
+  matching parent brings no worktree with it.
+- A worktree whose main repository is not a row is a top-level row, marked
+  the same way, its tooltip saying so.
+- A collapsed parent shows "N worktrees", and the most urgent hidden badge
+  when it is more urgent than its own.
+
+What select-all takes, and so what a filter-driven plan acts on, is
+`families.selectable`: the lines on screen less the dimmed ones. Collapsing a
+parent also drops its worktrees from the selection. The keyboard cursor moves
+through the same lines; ← and → close and open the parent under it.
+
+Collapse state is in the config: `worktrees_start` (Settings, "Worktrees
+start", expanded by default) and `collapsed`, the state picked per parent,
+remembered across restarts and cleared when `worktrees_start` changes.
 
 There is one grammar for selection expressions, in the engine; the CLI's
 `--select` uses the same parser.
@@ -141,6 +169,6 @@ There is one grammar for selection expressions, in the engine; the CLI's
 ## Testing
 
 Unit tests target the pure folds and functions — `useScan.test.ts`,
-`jobs.test.ts`, `guard.test.ts` — and one component test, `Grid.test.tsx`,
-covers keyboard and pointer selection. Component tests use
+`jobs.test.ts`, `guard.test.ts`, `families.test.ts` — and one component test,
+`Grid.test.tsx`, covers keyboard and pointer selection and the worktree rows. Component tests use
 `@testing-library/react`; there is no end-to-end suite in this crate.

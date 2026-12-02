@@ -261,6 +261,25 @@ pub async fn set_fetch_interval(app: State<'_, App>, secs: Option<u64>) -> Resul
 }
 
 #[tauri::command]
+pub fn set_worktrees_start(
+    app: State<'_, App>,
+    start: crate::config::WorktreesStart,
+) -> Result<Config> {
+    edit(&app, |c| {
+        c.set_worktrees_start(start);
+        true
+    })
+}
+
+#[tauri::command]
+pub fn set_collapsed(app: State<'_, App>, parent: PathBuf, collapsed: bool) -> Result<Config> {
+    edit(&app, |c| {
+        c.set_collapsed(parent, collapsed);
+        true
+    })
+}
+
+#[tauri::command]
 pub async fn fetch_now(app: State<'_, App>, id: RepoId) -> Result<BatchId> {
     // The background fetch, run now rather than when its slot comes round.
     let plan = app.engine.plan(BACKGROUND_FETCH, Selection::ids([id])).await?;

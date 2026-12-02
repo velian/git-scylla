@@ -62,3 +62,4 @@ export type { SyncPlan } from "./SyncPlan";
 export type { UiEvent } from "./UiEvent";
 export type { Upstream } from "./Upstream";
 export type { WorkTree } from "./WorkTree";
+export type { WorktreesStart } from "./WorktreesStart";

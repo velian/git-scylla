@@ -9,7 +9,6 @@ import {
 import type { RepoId, RepoRow } from "./bindings";
 import {
   branch,
-  compare,
   name,
   outcomeDetail,
   relativePath,
@@ -18,6 +17,7 @@ import {
   type SortKey,
 } from "./columns";
 import { engine } from "./engine/client";
+import { arrange, worktreesOf, type Line } from "./families";
 import { FetchCellView } from "./FetchCell";
 import { useDismiss } from "./useDismiss";
 
@@ -37,7 +37,14 @@ export type GridHandle = {
 };
 
 type Props = {
+  /** Every row, whether or not the filter matches it: a parent a matching
+   * worktree brings in is drawn from here. */
   rows: RepoRow[];
+  /** The filter's matches, or `null` for no filter. */
+  matching?: Set<RepoId> | null;
+  /** Are this parent's worktrees hidden? */
+  isCollapsed?: (parent: RepoId) => boolean;
+  onCollapse?: (parent: RepoId, collapsed: boolean) => void;
   roots: string[];
   selected: Set<RepoId>;
   onSelected: (next: Set<RepoId>) => void;
@@ -47,7 +54,7 @@ type Props = {
 };
 
 export const Grid = forwardRef<GridHandle, Props>(function Grid(
-  { rows, roots, selected, onSelected, onError, sort, onSort },
+  { rows, matching = null, isCollapsed = never, onCollapse, roots, selected, onSelected, onError, sort, onSort },
   ref,
 ) {
   const [anchor, setAnchor] = useState<RepoId | null>(null);
@@ -57,10 +64,13 @@ export const Grid = forwardRef<GridHandle, Props>(function Grid(
   const container = useRef<HTMLDivElement>(null);
   const fromPointer = useRef(false);
 
-  const sorted = useMemo(
-    () => [...rows].sort((a, b) => compare(a, b, sort.key, sort.dir)),
-    [rows, sort],
+  const lines = useMemo(
+    () => arrange(rows, matching, sort, isCollapsed),
+    [rows, matching, sort, isCollapsed],
   );
+  // What the cursor moves through and a selection can take: a dimmed parent
+  // is only there as context.
+  const sorted = useMemo(() => lines.filter((l) => !l.dimmed).map((l) => l.row), [lines]);
 
   useEffect(() => {
     cursorRow.current?.scrollIntoView({ block: "nearest" });
@@ -106,6 +116,15 @@ export const Grid = forwardRef<GridHandle, Props>(function Grid(
       return;
     }
 
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const line = here === -1 ? undefined : lines.find((l) => l.row.id === sorted[here].id);
+      if (line?.family && line.family.collapsed !== (e.key === "ArrowLeft")) {
+        e.preventDefault();
+        collapse(line);
+      }
+      return;
+    }
+
     if (e.key === " ") {
       e.preventDefault();
       if (here === -1) return;
@@ -137,6 +156,18 @@ export const Grid = forwardRef<GridHandle, Props>(function Grid(
       for (let i = lo; i <= hi; i++) next.add(sorted[i].id);
     }
     return next;
+  }
+
+  /** Open or close a parent. Closing it drops its worktrees from the
+   * selection, since a plan acts only on rows that can be seen. */
+  function collapse(line: Line) {
+    if (!line.family || !onCollapse) return;
+    const closing = !line.family.collapsed;
+    onCollapse(line.row.id, closing);
+    if (!closing) return;
+    const next = new Set(selected);
+    for (const id of worktreesOf(rows, line.row.id)) next.delete(id);
+    if (next.size !== selected.size) onSelected(next);
   }
 
   function toggle(id: RepoId) {
@@ -210,15 +241,19 @@ export const Grid = forwardRef<GridHandle, Props>(function Grid(
           </tr>
         </thead>
         <tbody>
-          {sorted.map((row, index) => {
+          {lines.map((line) => {
+            const { row, dimmed, family } = line;
             const problem = outcomeDetail(row);
+            const index = sorted.indexOf(row);
             return (
               <tr
                 key={row.id}
                 ref={row.id === cursor ? cursorRow : undefined}
                 aria-selected={selected.has(row.id)}
-                className={`${selected.has(row.id) ? "is-selected" : ""} ${problem ? "is-untrusted" : ""} ${row.stale ? "is-stale" : ""} ${row.id === cursor ? "is-cursor" : ""}`}
-                onClick={(e) => click(e, row, index)}
+                className={`${selected.has(row.id) ? "is-selected" : ""} ${problem ? "is-untrusted" : ""} ${row.stale ? "is-stale" : ""} ${row.id === cursor ? "is-cursor" : ""}${line.depth === 1 ? " is-worktree" : ""}${dimmed ? " is-dimmed" : ""}`}
+                onClick={(e) => {
+                  if (!dimmed) click(e, row, index);
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setMenu({ row, x: e.clientX, y: e.clientY });
@@ -230,14 +265,41 @@ export const Grid = forwardRef<GridHandle, Props>(function Grid(
                     checked={selected.has(row.id)}
                     aria-label={`Select ${name(row)}`}
                     readOnly
+                    disabled={dimmed}
                     onClick={(e) => {
                       e.stopPropagation();
-                      toggle(row.id);
+                      if (!dimmed) toggle(row.id);
                     }}
                   />
                 </td>
                 <td className="col-name">
-                  {name(row)}
+                  {family && (
+                    <button
+                      className="family-toggle"
+                      aria-label={`${family.collapsed ? "Expand" : "Collapse"} ${name(row)}`}
+                      aria-expanded={!family.collapsed}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        collapse(line);
+                      }}
+                    >
+                      {family.collapsed ? "▸" : "▾"}
+                    </button>
+                  )}
+                  {line.worktreeOf && (
+                    <span
+                      className="worktree-mark"
+                      title={`Worktree of ${line.worktreeOf.main}${line.worktreeOf.listed ? "" : ", which is not in the list"}`}
+                    >
+                      ⎇
+                    </span>
+                  )}
+                  <span className="row-name">{name(row)}</span>
+                  {family?.collapsed && (
+                    <span className="family-count">
+                      {family.count} {family.count === 1 ? "worktree" : "worktrees"}
+                    </span>
+                  )}
                   {row.stale && (
                     <span className="stale-mark" title="Not yet re-read this session">
                       refreshing
@@ -255,6 +317,14 @@ export const Grid = forwardRef<GridHandle, Props>(function Grid(
                   >
                     {row.badge_label}
                   </span>
+                  {family?.hiddenBadge && (
+                    <span
+                      className={`badge badge--hidden badge--${family.hiddenBadge.label}`}
+                      title="In a hidden worktree"
+                    >
+                      {family.hiddenBadge.label}
+                    </span>
+                  )}
                 </td>
                 <td className="col-status">{row.status}</td>
                 <FetchCellView id={row.id} cell={row.fetch_cell} onError={onError} />
@@ -323,6 +393,10 @@ function RowMenu({
       </li>
     </ul>
   );
+}
+
+function never(): boolean {
+  return false;
 }
 
 function clamp(i: number, len: number): number {

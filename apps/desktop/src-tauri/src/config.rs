@@ -1,6 +1,8 @@
-//! The persisted configuration: roots, editor, terminal, custom commands.
+//! The persisted configuration: roots, editor, terminal, custom commands, and
+//! how the grid shows worktrees.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +15,20 @@ pub struct Config {
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]
     pub fetch_interval_secs: Option<u64>,
     pub custom: Vec<CustomCommand>,
+    /// Whether a family's worktrees start shown or hidden under its parent.
+    pub worktrees_start: WorktreesStart,
+    /// The state the user picked for a parent, by its path, which beats
+    /// `worktrees_start`. Cleared when `worktrees_start` changes.
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, boolean>"))]
+    pub collapsed: BTreeMap<PathBuf, bool>,
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreesStart {
+    #[default]
+    Expanded,
+    Collapsed,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -60,6 +76,29 @@ impl Config {
 }
 
 impl Config {
+    /// Are this parent's worktrees hidden?
+    pub fn is_collapsed(&self, parent: &Path) -> bool {
+        self.collapsed
+            .get(parent)
+            .copied()
+            .unwrap_or(self.worktrees_start == WorktreesStart::Collapsed)
+    }
+
+    /// Remember the state the user picked for one parent.
+    pub fn set_collapsed(&mut self, parent: PathBuf, collapsed: bool) {
+        self.collapsed.insert(parent, collapsed);
+    }
+
+    /// Change how every family starts, forgetting the states picked so far,
+    /// so the new setting applies to every family. Setting it to what it is
+    /// already changes nothing.
+    pub fn set_worktrees_start(&mut self, start: WorktreesStart) {
+        if self.worktrees_start != start {
+            self.worktrees_start = start;
+            self.collapsed.clear();
+        }
+    }
+
     pub fn add_root(&mut self, root: PathBuf) -> bool {
         if self.roots.iter().any(|r| root.starts_with(r)) {
             return false;
@@ -190,6 +229,36 @@ mod tests {
         assert!(c.remove_root(Path::new("/a")));
         assert!(!c.remove_root(Path::new("/a")));
         assert!(c.roots.is_empty());
+    }
+
+    #[test]
+    fn worktrees_start_expanded_and_a_parents_own_choice_is_remembered() {
+        let mut c = Config::default();
+        assert_eq!(c.worktrees_start, WorktreesStart::Expanded);
+        assert!(!c.is_collapsed(Path::new("/w/app")));
+
+        c.set_collapsed("/w/app".into(), true);
+        assert!(c.is_collapsed(Path::new("/w/app")));
+        assert!(!c.is_collapsed(Path::new("/w/lib")));
+
+        // Remembered across a restart: it is part of what is saved.
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.is_collapsed(Path::new("/w/app")));
+    }
+
+    #[test]
+    fn changing_how_worktrees_start_forgets_every_parents_choice() {
+        let mut c = Config::default();
+        c.set_collapsed("/w/app".into(), true);
+        c.set_collapsed("/w/lib".into(), false);
+
+        c.set_worktrees_start(WorktreesStart::Collapsed);
+        assert!(c.collapsed.is_empty());
+        assert!(c.is_collapsed(Path::new("/w/lib")), "the new default applies to every family");
+
+        c.set_collapsed("/w/lib".into(), false);
+        c.set_worktrees_start(WorktreesStart::Collapsed);
+        assert!(!c.is_collapsed(Path::new("/w/lib")), "setting it to what it was is no change");
     }
 
     #[test]

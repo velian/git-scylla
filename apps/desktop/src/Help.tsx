@@ -5,6 +5,7 @@ const HOTKEYS: { keys: string; label: string }[][] = [
     { keys: "↑ ↓", label: "Move the row cursor" },
     { keys: "Shift+↑ ↓", label: "Extend selection" },
     { keys: "Space", label: "Toggle selection at cursor" },
+    { keys: "← →", label: "Hide or show a repository's worktrees" },
     { keys: "⌘A", label: "Select all" },
     { keys: "Esc", label: "Clear selection" },
   ],

@@ -492,6 +492,18 @@ p {
 
 /* Cached rows, not yet re-read this session: dimmed, never shown as verified. */
 tbody tr.is-stale { opacity: 0.55; }
+tbody tr.is-dimmed { opacity: 0.45; cursor: default; }
+tbody tr.is-worktree .col-name { padding-left: 1.6em; }
+.family-toggle {
+  border: none;
+  background: none;
+  padding: 0 0.3em 0 0;
+  color: inherit;
+  cursor: pointer;
+}
+.worktree-mark { margin-right: 0.3em; opacity: 0.7; }
+.family-count { margin-left: 0.5em; font-size: 0.85em; opacity: 0.7; }
+.badge--hidden { margin-left: 0.4em; font-size: 0.85em; opacity: 0.8; }
 .stale-mark {
   margin-left: 0.5em;
   font-size: 0.85em;

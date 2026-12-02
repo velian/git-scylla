@@ -1,7 +1,7 @@
 /** The custom-command editor, plus editor/terminal configuration. */
 import { useEffect, useState } from "react";
 import { engine } from "./engine/client";
-import type { CustomCommand } from "./bindings";
+import type { CustomCommand, WorktreesStart } from "./bindings";
 
 const DEFAULT_FETCH_INTERVAL_MINUTES = 15;
 
@@ -10,22 +10,26 @@ export function Settings({
   editor,
   terminal,
   fetchIntervalSecs,
+  worktreesStart,
   onSave,
   onRemove,
   onSetEditor,
   onSetTerminal,
   onSetFetchInterval,
+  onSetWorktreesStart,
   onClose,
 }: {
   custom: CustomCommand[];
   editor: string | null;
   terminal: string | null;
   fetchIntervalSecs: number | null;
+  worktreesStart: WorktreesStart;
   onSave: (command: CustomCommand) => void;
   onRemove: (name: string) => void;
   onSetEditor: (editor: string | null) => void;
   onSetTerminal: (terminal: string | null) => void;
   onSetFetchInterval: (secs: number | null) => void;
+  onSetWorktreesStart: (start: WorktreesStart) => void;
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState<CustomCommand | null>(null);
@@ -110,6 +114,26 @@ export function Settings({
             );
           }}
         />
+      </section>
+
+      <section>
+        <h3>Worktrees</h3>
+        <p className="muted">
+          A repository's linked worktrees are listed under it. Whether each
+          one starts with them shown or hidden; changing this forgets the
+          ones you have opened or closed yourself.
+        </p>
+        <label>
+          Worktrees start{" "}
+          <select
+            aria-label="Worktrees start"
+            value={worktreesStart}
+            onChange={(e) => onSetWorktreesStart(e.target.value as WorktreesStart)}
+          >
+            <option value="Expanded">expanded</option>
+            <option value="Collapsed">collapsed</option>
+          </select>
+        </label>
       </section>
 
       <section>

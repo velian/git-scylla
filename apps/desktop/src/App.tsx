@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 import { asBridgeError, engine } from "./engine/client";
 import { summarise, type RootSummary } from "./roots";
@@ -10,6 +10,7 @@ import { PlanSheet } from "./PlanSheet";
 import { Drawer } from "./Drawer";
 import { Settings } from "./Settings";
 import { Help } from "./Help";
+import { arrange, selectable } from "./families";
 import * as jobs from "./jobs";
 import type { BatchView } from "./jobs";
 import type {
@@ -141,7 +142,7 @@ export default function App() {
         const target = e.target as HTMLElement | null;
         if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
         e.preventDefault();
-        setSelected(new Set(shownRef.current.map((r) => r.id)));
+        setSelected(new Set(shownRef.current));
       }
       if (e.key === "Escape") setSelected(new Set());
     }
@@ -256,7 +257,7 @@ export default function App() {
       case "FocusFilter":
         return filterBox.current?.select();
       case "SelectAll":
-        return setSelected(new Set(shownRef.current.map((r) => r.id)));
+        return setSelected(new Set(shownRef.current));
       case "ClearSelection":
         return setSelected(new Set());
       case "Refresh":
@@ -304,8 +305,19 @@ export default function App() {
   const summaries = summarise(roots.paths, repos, errors);
   const blocked = summaries.filter((s) => s.looksBlocked);
   const shown = matching === null ? repos : repos.filter((r) => matching.has(r.id));
-  const shownRef = useRef(shown);
-  shownRef.current = shown;
+  const { worktrees_start, collapsed } = roots.config;
+  const isCollapsed = useCallback(
+    (parent: RepoId) => collapsed[parent] ?? worktrees_start === "Collapsed",
+    [collapsed, worktrees_start],
+  );
+  // What select-all takes: the rows on screen, not a worktree under a
+  // collapsed parent or a parent dimmed as context for a matching worktree.
+  const visible = useMemo(
+    () => selectable(arrange(repos, matching, sort, isCollapsed)),
+    [repos, matching, sort, isCollapsed],
+  );
+  const shownRef = useRef(visible);
+  shownRef.current = visible;
   const sheetRef = useRef(sheet);
   sheetRef.current = sheet;
   const menuRef = useRef(onMenu);
@@ -415,7 +427,12 @@ export default function App() {
           )}
           <Grid
             ref={gridRef}
-            rows={shown}
+            rows={repos}
+            matching={matching}
+            isCollapsed={isCollapsed}
+            onCollapse={(parent, shut) =>
+              void engine.setCollapsed(parent, shut).then(roots.adopt).catch(report)
+            }
             roots={roots.paths}
             selected={selected}
             onSelected={setSelected}
@@ -444,6 +461,7 @@ export default function App() {
           editor={roots.config.editor}
           terminal={roots.config.terminal}
           fetchIntervalSecs={roots.config.fetch_interval_secs}
+          worktreesStart={roots.config.worktrees_start}
           onClose={() => setSettingsOpen(false)}
           onSave={(command: CustomCommand) =>
             void engine.putCustom(command).then(roots.adopt).catch(report)
@@ -457,6 +475,9 @@ export default function App() {
           }
           onSetFetchInterval={(secs) =>
             void engine.setFetchInterval(secs).then(roots.adopt).catch(report)
+          }
+          onSetWorktreesStart={(start) =>
+            void engine.setWorktreesStart(start).then(roots.adopt).catch(report)
           }
         />
       )}

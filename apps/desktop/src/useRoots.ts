@@ -10,6 +10,8 @@ const EMPTY: Config = {
   terminal: null,
   fetch_interval_secs: null,
   custom: [],
+  worktrees_start: "Expanded",
+  collapsed: {},
 };
 
 export type Roots = {

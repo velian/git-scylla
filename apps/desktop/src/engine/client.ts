@@ -21,6 +21,7 @@ import type {
   ScanId,
   Selection,
   UiEvent,
+  WorktreesStart,
 } from "../bindings";
 
 const CHANNEL = "engine://events";
@@ -90,6 +91,12 @@ export const engine = {
 
   setFetchInterval: (secs: number | null): Promise<Config> =>
     invoke("set_fetch_interval", { secs }),
+
+  setWorktreesStart: (start: WorktreesStart): Promise<Config> =>
+    invoke("set_worktrees_start", { start }),
+
+  setCollapsed: (parent: RepoId, collapsed: boolean): Promise<Config> =>
+    invoke("set_collapsed", { parent, collapsed }),
 
   handOff: (what: Handoff, path: string): Promise<void> =>
     invoke("hand_off", { what, path }),

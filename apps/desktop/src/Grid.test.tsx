@@ -326,3 +326,116 @@ describe("opening a repository on the web", () => {
     expect(engine.openWeb).toHaveBeenCalledWith("https://github.com/o/alpha");
   });
 });
+
+describe("worktrees", () => {
+  function wt(name: string, main: string, over: Partial<RepoRow> = {}): RepoRow {
+    return { ...repo(name), kind: { type: "Worktree", value: { main: `/work/${main}` as RepoId } }, ...over };
+  }
+
+  const FAMILY = [repo("app"), wt("app-a", "app"), wt("app-b", "app", { badge_label: "conflict", badge_rank: 0 }), repo("lib")];
+
+  function Family({ rows = FAMILY, matching = null }: { rows?: RepoRow[]; matching?: Set<RepoId> | null }) {
+    const [selected, setSelected] = useState<Set<RepoId>>(new Set());
+    const [sort, setSort] = useState<Sort>({ key: "name", dir: "asc" });
+    const [collapsed, setCollapsed] = useState<Set<RepoId>>(new Set());
+    return (
+      <Grid
+        rows={rows}
+        matching={matching}
+        roots={["/work"]}
+        selected={selected}
+        onSelected={setSelected}
+        onError={() => {}}
+        sort={sort}
+        onSort={setSort}
+        isCollapsed={(id) => collapsed.has(id)}
+        onCollapse={(id, shut) =>
+          setCollapsed((prev) => {
+            const next = new Set(prev);
+            shut ? next.add(id) : next.delete(id);
+            return next;
+          })
+        }
+      />
+    );
+  }
+
+  const named = (name: string) =>
+    screen.getAllByRole("row").find((r) => r.querySelector(".row-name")?.textContent === name)!;
+  const picked = () =>
+    screen
+      .getAllByRole("row")
+      .filter((r) => r.getAttribute("aria-selected") === "true")
+      .map((r) => r.querySelector(".row-name")?.textContent);
+  const names = () =>
+    screen
+      .getAllByRole("row")
+      .map((r) => r.querySelector(".row-name")?.textContent)
+      .filter(Boolean);
+
+  it("lists worktrees under their parent, and a collapsed parent counts them", async () => {
+    const user = userEvent.setup();
+    render(<Family />);
+    expect(names()).toEqual(["app", "app-a", "app-b", "lib"]);
+    expect(named("app-a").className).toContain("is-worktree");
+
+    await user.click(screen.getByRole("button", { name: "Collapse app" }));
+    expect(names()).toEqual(["app", "lib"]);
+    expect(within(named("app")).getByText("2 worktrees")).toBeDefined();
+    expect(within(named("app")).getByTitle("In a hidden worktree").textContent).toBe("conflict");
+
+    await user.click(screen.getByRole("button", { name: "Expand app" }));
+    expect(names()).toEqual(["app", "app-a", "app-b", "lib"]);
+  });
+
+  it("selects only what is visible when everything is selected", async () => {
+    const user = userEvent.setup();
+    render(<Family />);
+    await user.click(screen.getByRole("button", { name: "Collapse app" }));
+    await user.click(screen.getByRole("checkbox", { name: "Select all" }));
+    expect(picked()).toEqual(["app", "lib"]);
+  });
+
+  it("drops a parent's worktrees from the selection when it is collapsed", async () => {
+    const user = userEvent.setup();
+    render(<Family />);
+    await user.click(screen.getByRole("checkbox", { name: "Select all" }));
+    await user.click(screen.getByRole("button", { name: "Collapse app" }));
+    await user.click(screen.getByRole("button", { name: "Expand app" }));
+    expect(picked()).toEqual(["app", "lib"]);
+  });
+
+  it("dims the parent a matching worktree brings in, and never selects it", async () => {
+    const user = userEvent.setup();
+    render(<Family matching={new Set(["/work/app-a" as RepoId])} />);
+    expect(names()).toEqual(["app", "app-a"]);
+    expect(named("app").className).toContain("is-dimmed");
+    expect((within(named("app")).getByRole("checkbox") as HTMLInputElement).disabled).toBe(true);
+
+    await user.click(named("app"));
+    expect(picked()).toEqual([]);
+    await user.click(screen.getByRole("checkbox", { name: "Select all" }));
+    expect(picked()).toEqual(["app-a"]);
+  });
+
+  it("marks a worktree with its main repository, listed or not", () => {
+    render(<Family rows={[...FAMILY, wt("stray", "gone")]} />);
+    expect(within(named("app-a")).getByTitle("Worktree of /work/app")).toBeDefined();
+    expect(
+      within(named("stray")).getByTitle("Worktree of /work/gone, which is not in the list"),
+    ).toBeDefined();
+  });
+
+  it("moves the keyboard cursor through visible, selectable rows only", async () => {
+    const user = userEvent.setup();
+    render(<Family rows={[...FAMILY, repo("zed")]} matching={new Set(["/work/app-a", "/work/lib", "/work/zed"] as RepoId[])} />);
+    await user.click(named("app-a"));
+    await user.keyboard("{ArrowUp}");
+    expect(picked()).toEqual(["app-a"]);
+
+    await user.keyboard("{ArrowDown}");
+    expect(picked()).toEqual(["lib"]);
+    await user.keyboard("{ArrowDown}");
+    expect(picked()).toEqual(["zed"]);
+  });
+});
