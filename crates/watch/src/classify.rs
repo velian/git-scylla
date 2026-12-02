@@ -65,10 +65,26 @@ fn git_relative(rel: &Path, bare: bool) -> Option<&Path> {
     rel.strip_prefix(".git").ok()
 }
 
+/// Is this path, relative to a common git directory, state the whole family
+/// shares rather than the state of the one repository that directory is the
+/// own git directory of?
+///
+/// Branches, tags, remote-tracking refs and the stash are refs, shared; so is
+/// the config. `HEAD`, the index and an operation in progress are each
+/// worktree's own, and stay with the main repository.
+pub fn is_shared(rel: &Path) -> bool {
+    let mut comps = rel.components().map(Component::as_os_str);
+    match comps.next() {
+        Some(first) if first == "refs" || first == "packed-refs" || first == "config" => true,
+        Some(first) if first == "logs" => comps.next().is_some_and(|c| c == "refs"),
+        _ => false,
+    }
+}
+
 /// Is `first` the first component of `path`?
 ///
 /// Component-wise, so `objects-cache/x` is not inside `objects/`.
-fn starts_with_component(path: &Path, first: &str) -> bool {
+pub(crate) fn starts_with_component(path: &Path, first: &str) -> bool {
     matches!(path.components().next(), Some(Component::Normal(c)) if c == first)
 }
 
@@ -149,6 +165,19 @@ mod tests {
         assert_eq!(bare("HEAD"), Verdict::Reprobe);
         // The same path in a normal repository is worktree content.
         assert_eq!(v("objects/ab/cdef", Change::Touched), Verdict::Reprobe);
+    }
+
+    #[test]
+    fn refs_and_config_are_shared_and_head_and_index_are_not() {
+        for shared in
+            ["refs/heads/main", "refs/stash", "packed-refs", "config", "logs/refs/heads/x"]
+        {
+            assert!(is_shared(Path::new(shared)), "{shared}");
+        }
+        for own in ["HEAD", "index", "logs/HEAD", "MERGE_HEAD", "rebase-merge/done", "worktrees/x"]
+        {
+            assert!(!is_shared(Path::new(own)), "{own}");
+        }
     }
 
     #[test]

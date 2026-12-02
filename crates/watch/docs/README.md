@@ -149,6 +149,36 @@ engine is watched.
 `IndexHandle` refills the index without requiring the caller to hold a lock
 across an await point.
 
+## Linked worktrees
+
+A linked worktree keeps its git directory inside its main repository's:
+`HEAD`, the index and operation state in `<main>/.git/worktrees/<id>/`, and
+refs, config and stash in `<main>/.git/` itself, shared by the whole
+**family**. A path-prefix match alone would credit every one of those changes
+to the main repository, and a worktree elsewhere on disk would never hear of
+them.
+
+So `Watched` carries each repository's `git_dir`, its own, and `common_dir`,
+the one it shares (the same directory unless it is a linked worktree), and
+the index answers a second prefix question: which known git directory is a
+path in. A path in one is attributed before any path match:
+
+| Where | Re-probes |
+|---|---|
+| `<common>/worktrees/<id>/**` | that worktree alone, refs included |
+| `<common>/refs/**`, `packed-refs`, `config`, `logs/refs/**` | every member of the family (`Index::sharing`) |
+| anything else in `<common>` (`HEAD`, `index`, `MERGE_HEAD`, …) | the repository whose own git directory it is, if indexed |
+| `<common>/worktrees/<id>` of a worktree not indexed | nothing |
+
+`objects/**` and a created `index.lock` are ignored in all of them, as in
+`classify::verdict`. A family whose main repository is not indexed still works:
+its worktrees are credited with their own directories and with shared refs.
+
+`reindex` covers a linked worktree only when its git directories are under a
+watched root too. One whose main repository lives outside every root gets no
+event for a commit, so claiming it watched would keep a stale row looking
+fresh.
+
 ## Bare repositories
 
 A bare repository's git directory is its root; there is no separate worktree.

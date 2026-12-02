@@ -311,3 +311,63 @@ async fn a_family_is_dev_tagged_once() {
     let jobs = run(&h, h.plan(dev_tag(), Selection::All).await.unwrap()).await;
     assert!(jobs.iter().all(|j| !matches!(j.state, JobState::Failed { .. })), "{jobs:?}");
 }
+
+// ---- the watcher credits a worktree's changes to its row ----------------
+
+/// A real watcher on `root`, indexed from the engine and forwarding to it, as
+/// the desktop app wires one.
+async fn watching(h: &EngineHandle, root: &Path) -> git_scylla_watch::Watcher {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let watcher =
+        git_scylla_watch::Watcher::start(&[root.to_path_buf()], tx, Duration::from_millis(100))
+            .unwrap();
+    let covered = watcher.reindex(h.watched().await.unwrap());
+    h.set_watched(covered).await.unwrap();
+    let forward = h.clone();
+    tokio::spawn(async move {
+        while let Some(what) = rx.recv().await {
+            if forward.invalidate(what).await.is_err() {
+                return;
+            }
+        }
+    });
+    // FSEvents reports from the moment it starts; let it settle first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    watcher
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_in_a_worktree_refreshes_the_worktrees_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["wt"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    let _watcher = watching(&h, &root).await;
+    let before = by_name(&snaps, "wt").head_oid.clone();
+
+    git(&root.join("wt"), &["commit", "--allow-empty", "-m", "in the worktree"]);
+
+    eventually(&h, "the worktree's row moved", |s| by_name(s, "wt").head_oid != before).await;
+    let after = h.snapshot().await.unwrap();
+    assert!(by_name(&after, "main").is_clean());
+    assert_eq!(by_name(&after, "main").head_oid, by_name(&snaps, "main").head_oid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_shared_refs_refreshes_every_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["wt"]);
+    git(&root.join("wt"), &["branch", "--set-upstream-to=origin/main"]);
+    let h = Engine::start(config()).handle();
+    h.scan_to_completion(vec![root.clone()], false).await.unwrap();
+    let _watcher = watching(&h, &root).await;
+    advance_origin(tmp.path());
+
+    // A fetch from a terminal, in the main checkout.
+    git(&root.join("main"), &["fetch"]);
+
+    eventually(&h, "both rows are one behind", |s| {
+        behind(by_name(s, "main")) == Some(1) && behind(by_name(s, "wt")) == Some(1)
+    })
+    .await;
+}

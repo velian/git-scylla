@@ -78,6 +78,11 @@ impl Pending {
             return;
         }
 
+        if let Some(dir) = index.git_dir_of(&obs.path) {
+            self.absorb_git_dir(index, dir, obs);
+            return;
+        }
+
         let Some(owner) = index.owner(&obs.path) else {
             if let Some(root) = classify::repository_appearing(&obs.path) {
                 self.discover.insert(root);
@@ -89,8 +94,35 @@ impl Pending {
             // `owner` returned it, so it is a prefix.
             return;
         };
-        if classify::verdict(rel, owner.bare, obs.change) == Verdict::Reprobe {
+        if classify::verdict(rel, owner.is_bare(), obs.change) == Verdict::Reprobe {
             self.repos.insert(owner.id.clone());
+        }
+    }
+
+    /// A change inside the git directory `dir`, known to the index.
+    ///
+    /// A linked worktree's own git directory is its alone. In a shared one,
+    /// refs and config belong to the whole family, and everything else to the
+    /// repository whose own git directory it is.
+    fn absorb_git_dir(&mut self, index: &Index, dir: &Path, obs: &Observed) {
+        let Ok(rel) = obs.path.strip_prefix(dir) else { return };
+        if classify::verdict(rel, true, obs.change) == Verdict::Ignore {
+            return;
+        }
+        let own = index.with_git_dir(dir);
+        if let Some(linked) = own.filter(|w| w.is_linked()) {
+            // Even its refs (`refs/bisect`) are its own.
+            self.repos.insert(linked.id.clone());
+            return;
+        }
+        // A worktree's own directory under one the index does not hold.
+        if classify::starts_with_component(rel, "worktrees") {
+            return;
+        }
+        if classify::is_shared(rel) {
+            self.repos.extend(index.sharing(dir).map(|w| w.id.clone()));
+        } else if let Some(own) = own {
+            self.repos.insert(own.id.clone());
         }
     }
 
@@ -127,7 +159,7 @@ fn vanished(index: &Index, path: &Path, exists: &dyn Fn(&Path) -> bool) -> Vec<R
 
 /// Is `path` the git directory that makes `w` a repository?
 fn is_git_dir_of(w: &Watched, path: &Path) -> bool {
-    !w.bare && path.strip_prefix(&w.path).is_ok_and(|rel| rel == Path::new(".git"))
+    !w.is_bare() && path.strip_prefix(&w.path).is_ok_and(|rel| rel == Path::new(".git"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -230,9 +262,12 @@ impl Watcher {
     /// provides. The returned list is exactly what the watcher can attribute
     /// a change to.
     pub fn reindex(&self, repos: impl IntoIterator<Item = Watched>) -> Vec<RepoId> {
+        let under_a_root = |p: &Path| self.roots.iter().any(|root| p.starts_with(root));
+        // A linked worktree's git directories may be elsewhere: if no change
+        // to them can arrive, a commit there would go unseen.
         let covered: Vec<Watched> = repos
             .into_iter()
-            .filter(|w| self.roots.iter().any(|root| w.path.starts_with(root)))
+            .filter(|w| [&w.path, &w.git_dir, &w.common_dir].into_iter().all(|p| under_a_root(p)))
             .collect();
         let ids = covered.iter().map(|w| w.id.clone()).collect();
         self.index_handle().replace(covered);
@@ -282,7 +317,12 @@ mod tests {
     use super::*;
 
     fn watched(path: &str, bare: bool) -> Watched {
-        Watched { id: RepoId::from_canonical(path), path: path.into(), bare }
+        let id = RepoId::from_canonical(path);
+        if bare {
+            Watched::bare(id, path.into())
+        } else {
+            Watched::checkout(id, path.into())
+        }
     }
 
     fn index() -> Index {
@@ -450,6 +490,91 @@ mod tests {
 }
 
 #[cfg(test)]
+mod families {
+    //! A main repository and its linked worktrees, sharing one git directory.
+
+    use super::*;
+
+    fn id(p: &str) -> RepoId {
+        RepoId::from_canonical(p)
+    }
+
+    fn family(with_main: bool) -> Index {
+        let wt = |name: &str| {
+            Watched::linked(
+                id(&format!("/work/{name}")),
+                format!("/work/{name}").into(),
+                format!("/work/main/.git/worktrees/{name}").into(),
+            )
+        };
+        let main = Watched::checkout(id("/work/main"), "/work/main".into());
+        Index::new(with_main.then_some(main).into_iter().chain([wt("a"), wt("b")]))
+    }
+
+    fn after(index: &Index, paths: &[&str]) -> Vec<Invalidation> {
+        let mut p = Pending::default();
+        for path in paths {
+            p.absorb(index, &Observed::new(*path, Change::Touched), &|_| true);
+        }
+        p.drain()
+    }
+
+    #[test]
+    fn a_worktrees_head_and_index_are_its_own() {
+        let index = family(true);
+        assert_eq!(
+            after(
+                &index,
+                &["/work/main/.git/worktrees/a/HEAD", "/work/main/.git/worktrees/a/index"]
+            ),
+            [Invalidation::Repos(vec![id("/work/a")])]
+        );
+        assert_eq!(
+            after(&index, &["/work/main/.git/worktrees/a/refs/bisect/bad"]),
+            [Invalidation::Repos(vec![id("/work/a")])]
+        );
+    }
+
+    #[test]
+    fn the_main_repositorys_head_and_index_are_its_own() {
+        assert_eq!(
+            after(&family(true), &["/work/main/.git/HEAD", "/work/main/.git/index"]),
+            [Invalidation::Repos(vec![id("/work/main")])]
+        );
+    }
+
+    #[test]
+    fn shared_refs_are_the_whole_familys() {
+        let everyone = Invalidation::Repos(vec![id("/work/a"), id("/work/b"), id("/work/main")]);
+        assert_eq!(
+            after(&family(true), &["/work/main/.git/refs/heads/a"]),
+            std::slice::from_ref(&everyone)
+        );
+        assert_eq!(after(&family(true), &["/work/main/.git/packed-refs"]), [everyone]);
+    }
+
+    #[test]
+    fn without_the_main_repository_its_worktrees_are_still_credited() {
+        let index = family(false);
+        assert_eq!(
+            after(&index, &["/work/main/.git/worktrees/b/HEAD"]),
+            [Invalidation::Repos(vec![id("/work/b")])]
+        );
+        assert_eq!(
+            after(&index, &["/work/main/.git/refs/remotes/origin/main"]),
+            [Invalidation::Repos(vec![id("/work/a"), id("/work/b")])]
+        );
+        assert_eq!(after(&index, &["/work/main/.git/HEAD"]), []);
+    }
+
+    #[test]
+    fn a_worktrees_objects_are_no_more_news_than_anyone_elses() {
+        assert_eq!(after(&family(true), &["/work/main/.git/objects/ab/cd"]), []);
+        assert_eq!(after(&family(true), &["/work/main/.git/worktrees/a/index.lock"]), []);
+    }
+}
+
+#[cfg(test)]
 mod backend {
     //! The `notify` wiring, tested against a real filesystem.
 
@@ -472,11 +597,7 @@ mod backend {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let watcher =
             Watcher::start(std::slice::from_ref(&root), tx, Duration::from_millis(100)).unwrap();
-        watcher.reindex([Watched {
-            id: RepoId::from_canonical(&repo),
-            path: repo.clone(),
-            bare: false,
-        }]);
+        watcher.reindex([Watched::checkout(RepoId::from_canonical(&repo), repo.clone())]);
 
         std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
         assert_eq!(
@@ -523,16 +644,31 @@ mod backend {
         let canonical = tmp.path().canonicalize().unwrap();
         let inside = canonical.join("watched/api");
         let outside = canonical.join("elsewhere/web");
-        let repo = |path: &Path| Watched {
-            id: RepoId::from_canonical(path),
-            path: path.to_path_buf(),
-            bare: false,
-        };
+        let repo =
+            |path: &Path| Watched::checkout(RepoId::from_canonical(path), path.to_path_buf());
 
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let watcher = Watcher::start(&[root], tx, Duration::from_millis(100)).unwrap();
         let indexed = watcher.reindex([repo(&inside), repo(&outside)]);
         assert_eq!(indexed, [RepoId::from_canonical(&inside)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_whose_git_directory_is_not_watched_is_not_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = tmp.path().canonicalize().unwrap();
+        let root = canonical.join("watched");
+        std::fs::create_dir_all(&root).unwrap();
+        let wt = root.join("wt");
+        let linked = Watched::linked(
+            RepoId::from_canonical(&wt),
+            wt.clone(),
+            canonical.join("elsewhere/main/.git/worktrees/wt"),
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let watcher = Watcher::start(&[root], tx, Duration::from_millis(100)).unwrap();
+        assert_eq!(watcher.reindex([linked]), Vec::<RepoId>::new());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -545,11 +681,7 @@ mod backend {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let watcher =
             Watcher::start(std::slice::from_ref(&root), tx, Duration::from_millis(100)).unwrap();
-        watcher.reindex([Watched {
-            id: RepoId::from_canonical(&repo),
-            path: repo.clone(),
-            bare: false,
-        }]);
+        watcher.reindex([Watched::checkout(RepoId::from_canonical(&repo), repo.clone())]);
         drop(watcher);
 
         std::fs::write(repo.join("a.txt"), "hello\n").unwrap();

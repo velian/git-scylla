@@ -13,7 +13,7 @@ use crate::sched::{Limits, Permits, Scheduler, Ticket};
 use crate::Selection;
 use git_scylla_core::{
     looks_offline, Action, Batch, BatchId, BatchSummary, FetchHealth, FetchSchedule, Job, JobId,
-    JobOrigin, JobState, LogLine, Network, ProbeOutcome, RepoId, RepoSnapshot, Stream,
+    JobOrigin, JobState, LogLine, Network, ProbeOutcome, RepoId, RepoKind, RepoSnapshot, Stream,
 };
 use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walked, Walker};
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest, RefQuery, RefRequest};
@@ -64,6 +64,7 @@ pub enum Cmd {
     SetWatched { covered: HashSet<RepoId> },
     SetFetchInterval { interval: Duration },
     Snapshot { reply: oneshot::Sender<Vec<RepoSnapshot>> },
+    Watched { reply: oneshot::Sender<Vec<git_scylla_watch::Watched>> },
     Network { reply: oneshot::Sender<Network> },
     Select { sel: Selection, reply: oneshot::Sender<Vec<RepoId>> },
     JobLog { id: JobId, reply: oneshot::Sender<Vec<LogLine>> },
@@ -259,17 +260,10 @@ impl EngineHandle {
         self.send(Cmd::Invalidate { what }).await
     }
 
+    /// Every row, as the watcher indexes it: with the git directories
+    /// discovery found for it.
     pub async fn watched(&self) -> Result<Vec<git_scylla_watch::Watched>, Gone> {
-        Ok(self
-            .snapshot()
-            .await?
-            .into_iter()
-            .map(|s| git_scylla_watch::Watched {
-                id: s.id,
-                path: s.path,
-                bare: matches!(s.kind, git_scylla_core::RepoKind::Bare),
-            })
-            .collect())
+        self.ask(|reply| Cmd::Watched { reply }).await
     }
 
     pub async fn snapshot(&self) -> Result<Vec<RepoSnapshot>, Gone> {
@@ -740,6 +734,15 @@ impl Actor {
 
             Cmd::Snapshot { reply } => {
                 let _ = reply.send(self.sorted_snapshots());
+            }
+
+            Cmd::Watched { reply } => {
+                let watched = self
+                    .sorted_snapshots()
+                    .into_iter()
+                    .filter_map(|s| self.watched_as(s))
+                    .collect();
+                let _ = reply.send(watched);
             }
 
             Cmd::Network { reply } => {
@@ -1269,6 +1272,23 @@ impl Actor {
         let mut snaps: Vec<RepoSnapshot> = self.snapshots.values().cloned().collect();
         snaps.sort_by(|a, b| a.path.cmp(&b.path));
         snaps
+    }
+
+    /// How the watcher should index a row.
+    ///
+    /// A linked worktree's git directory is wherever discovery found it, so
+    /// a row restored from the cache and not yet found again is left out: no
+    /// change to it can be attributed until it is.
+    fn watched_as(&self, s: RepoSnapshot) -> Option<git_scylla_watch::Watched> {
+        use git_scylla_watch::Watched;
+        let found = self.found.get(&s.id);
+        Some(match &s.kind {
+            RepoKind::Bare => Watched::bare(s.id, s.path),
+            RepoKind::Worktree { .. } => {
+                Watched::linked(s.id, s.path, found?.per_worktree_dir.clone())
+            }
+            RepoKind::Normal | RepoKind::Submodule { .. } => Watched::checkout(s.id, s.path),
+        })
     }
 
     /// The family `repo` belongs to, as discovery classified it. A repository
