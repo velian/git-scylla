@@ -111,6 +111,8 @@ fn code(e: &Eligibility) -> String {
             // Never produced here: one member per family is a rule across the
             // rows of a plan, and the table judges each repository alone.
             SkipReason::FetchedWithFamily(_) => "family".into(),
+            SkipReason::CheckedOutElsewhere { .. } => "elsewh".into(),
+            SkipReason::TaggedWithFamily(_) => "famtag".into(),
         },
     }
 }

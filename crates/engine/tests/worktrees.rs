@@ -208,3 +208,106 @@ async fn a_job_outside_a_family_re_probes_only_its_own_repository() {
     assert_eq!(by_name(&after, "main").probed_at, before("main"));
     assert_eq!(by_name(&after, "wt").probed_at, before("wt"));
 }
+
+// ---- a branch checked out in another worktree --------------------------
+
+fn to_default() -> Action {
+    Action::CheckoutDefault { branch: None, only_if_upstream_gone: false }
+}
+
+fn sync() -> Action {
+    Action::SyncDefault { mode: git_scylla_core::PullMode::FfOnly, plan: None }
+}
+
+fn skip_of(plan: &Plan, snaps: &[RepoSnapshot], name: &str) -> Option<SkipReason> {
+    let id = &by_name(snaps, name).id;
+    plan.skipped.iter().find(|(s, _)| s == id).map(|(_, why)| why.clone())
+}
+
+fn eligible(plan: &Plan) -> Vec<&str> {
+    plan.eligible.iter().map(|(id, _)| id.name()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_a_sibling_has_checked_out_is_skipped_up_front() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["wt"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    let held_by = |branch: &str, name: &str| SkipReason::CheckedOutElsewhere {
+        branch: branch.into(),
+        worktree: by_name(&snaps, name).id.clone(),
+    };
+
+    let checkout = Action::Checkout { rev: "wt".into(), create: false };
+    let plan = h.plan(checkout, only(&snaps, &["main"])).await.unwrap();
+    assert_eq!(eligible(&plan), Vec::<&str>::new());
+    assert_eq!(skip_of(&plan, &snaps, "main"), Some(held_by("wt", "wt")));
+
+    for action in [to_default(), sync()] {
+        let plan = h.plan(action.clone(), only(&snaps, &["wt"])).await.unwrap();
+        assert_eq!(eligible(&plan), Vec::<&str>::new(), "{action}");
+        assert_eq!(skip_of(&plan, &snaps, "wt"), Some(held_by("main", "main")), "{action}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_members_wanting_the_trunk_the_main_checkout_gets_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["a-wt", "z-wt"]);
+    git(&root.join("main"), &["checkout", "-b", "elsewhere"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    let held_by = |name: &str| SkipReason::CheckedOutElsewhere {
+        branch: "main".into(),
+        worktree: by_name(&snaps, name).id.clone(),
+    };
+
+    let plan = h.plan(to_default(), Selection::All).await.unwrap();
+    assert_eq!(eligible(&plan), vec!["main"]);
+    assert_eq!(skip_of(&plan, &snaps, "a-wt"), Some(held_by("main")));
+    assert_eq!(skip_of(&plan, &snaps, "z-wt"), Some(held_by("main")));
+
+    let plan = h.plan(to_default(), only(&snaps, &["z-wt", "a-wt"])).await.unwrap();
+    assert_eq!(eligible(&plan), vec!["a-wt"]);
+    assert_eq!(skip_of(&plan, &snaps, "z-wt"), Some(held_by("a-wt")));
+
+    let jobs = run(&h, h.plan(to_default(), Selection::All).await.unwrap()).await;
+    assert!(jobs.iter().all(|j| !matches!(j.state, JobState::Failed { .. })), "{jobs:?}");
+}
+
+// ---- dev tag runs once per family --------------------------------------
+
+fn dev_tag() -> Action {
+    Action::DevTag {
+        channel: "dev".into(),
+        bump: git_scylla_core::version::Bump::Minor,
+        name: None,
+        push: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_family_is_dev_tagged_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["a-wt", "z-wt"]);
+    let other = tmp.path().canonicalize().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-b", "main", "solo"]);
+    git(&other.join("solo"), &["commit", "--allow-empty", "-m", "c1"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone(), other], false).await.unwrap().snapshots;
+    let tagged_with = |name: &str| SkipReason::TaggedWithFamily(by_name(&snaps, name).id.clone());
+
+    let plan = h.plan(dev_tag(), Selection::All).await.unwrap();
+    assert_eq!(eligible(&plan), vec!["solo", "main"], "{:?}", plan.skipped);
+    assert_eq!(skip_of(&plan, &snaps, "a-wt"), Some(tagged_with("main")));
+    assert_eq!(skip_of(&plan, &snaps, "z-wt"), Some(tagged_with("main")));
+
+    let plan = h.plan(dev_tag(), only(&snaps, &["z-wt", "a-wt"])).await.unwrap();
+    assert_eq!(eligible(&plan), vec!["a-wt"]);
+    assert_eq!(skip_of(&plan, &snaps, "z-wt"), Some(tagged_with("a-wt")));
+
+    let jobs = run(&h, h.plan(dev_tag(), Selection::All).await.unwrap()).await;
+    assert!(jobs.iter().all(|j| !matches!(j.state, JobState::Failed { .. })), "{jobs:?}");
+}

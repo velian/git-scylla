@@ -114,6 +114,7 @@ pub fn plan(
     }
 
     once_per_family(action, snaps, &mut eligible, &mut skipped);
+    held_branches(snaps, &mut eligible, &mut skipped);
     let warning = warn_about(action, snaps, &eligible);
     PlanTemplate {
         plan: Plan {
@@ -131,8 +132,9 @@ pub fn plan(
 /// Keep one member of each family where one run serves them all.
 ///
 /// A family shares one git directory, so a fetch in any member updates the
-/// remote refs of every member. The member kept is the one [`family_leader`]
-/// names; the others are skipped as served by it.
+/// remote refs of every member, and every member would work out the same next
+/// dev tag from the tags they share. The member kept is the one
+/// [`family_leaders`] names; the others are skipped as served by it.
 fn once_per_family(
     action: &Action,
     snaps: &[RepoSnapshot],
@@ -141,6 +143,7 @@ fn once_per_family(
 ) {
     let why: fn(RepoId) -> SkipReason = match action {
         Action::Fetch { .. } => SkipReason::FetchedWithFamily,
+        Action::DevTag { .. } => SkipReason::TaggedWithFamily,
         _ => return,
     };
     let family_of: HashMap<&RepoId, &RepoId> = snaps.iter().map(|s| (&s.id, s.family())).collect();
@@ -153,6 +156,87 @@ fn once_per_family(
         }
         _ => true,
     });
+}
+
+/// Skip a row that would check out a branch another worktree of its family
+/// has, since git refuses to.
+///
+/// Two kinds of holder: a member of the family that has the branch checked
+/// out now, as its snapshot says, and another row of this plan that wants the
+/// same branch and is preferred to this one — the main checkout, otherwise
+/// the first by path ([`family_leaders`]).
+///
+/// Run after each pass of the gate. A checkout names its branch before
+/// resolving; a sync or a switch to the default branch only once resolving
+/// has named the trunk, so on the first pass they are passed over.
+fn held_branches(
+    snaps: &[RepoSnapshot],
+    eligible: &mut Vec<(RepoId, Action)>,
+    skipped: &mut Vec<(RepoId, SkipReason)>,
+) {
+    let by_id: HashMap<&RepoId, &RepoSnapshot> = snaps.iter().map(|s| (&s.id, s)).collect();
+    // (family, branch) -> the rows of this plan that want that branch.
+    let mut wanting: HashMap<(&RepoId, &str), Vec<&RepoId>> = HashMap::new();
+    for (id, action) in eligible.iter() {
+        let Some(snap) = by_id.get(id) else { continue };
+        if let Some(branch) = wanted_branch(action).filter(|b| snap.branch() != Some(*b)) {
+            wanting.entry((snap.family(), branch)).or_default().push(id);
+        }
+    }
+    let mut held: HashMap<RepoId, SkipReason> = HashMap::new();
+    for ((family, branch), rows) in &wanting {
+        let holder = snaps
+            .iter()
+            .filter(|s| s.family() == *family && s.branch() == Some(*branch))
+            .map(|s| &s.id)
+            .min();
+        let leader = match holder {
+            Some(_) => None,
+            None => family_leaders(rows.iter().copied(), |_| Some(*family)).remove(*family),
+        };
+        for row in rows {
+            let by = match (holder, &leader) {
+                (Some(h), _) if h != *row => h,
+                (None, Some(l)) if l != *row => l,
+                _ => continue,
+            };
+            let why = SkipReason::CheckedOutElsewhere {
+                branch: (*branch).to_string(),
+                worktree: by.clone(),
+            };
+            held.insert((*row).clone(), why);
+        }
+    }
+    eligible.retain(|(id, _)| match held.remove(id) {
+        Some(why) => {
+            skipped.push((id.clone(), why));
+            false
+        }
+        None => true,
+    });
+}
+
+/// The local branch running `action` checks out, where it is known yet.
+fn wanted_branch(action: &Action) -> Option<&str> {
+    match action {
+        // `-` is whichever branch was checked out before, not one named here.
+        Action::Checkout { rev, create: false } if rev != "-" => Some(rev),
+        Action::CheckoutDefault { branch: Some(b), .. } => Some(b),
+        Action::SyncDefault { plan: Some(p), .. } => Some(&p.default),
+        Action::Checkout { .. }
+        | Action::CheckoutDefault { branch: None, .. }
+        | Action::SyncDefault { plan: None, .. }
+        | Action::Fetch { .. }
+        | Action::Pull { .. }
+        | Action::Push { .. }
+        | Action::Commit { .. }
+        | Action::Stash { .. }
+        | Action::StashPop
+        | Action::Branch { .. }
+        | Action::Reset { .. }
+        | Action::DevTag { .. }
+        | Action::Custom { .. } => None,
+    }
 }
 
 /// Refuse before running rather than forty times over.
@@ -528,6 +612,7 @@ pub fn resolve(t: PlanTemplate, snaps: &[RepoSnapshot], answers: &RefAnswers) ->
             Eligibility::Skip(why) => p.skipped.push((id, why)),
         }
     }
+    held_branches(snaps, &mut kept, &mut p.skipped);
     p.eligible = kept;
     // The first pass warned about rows this pass may have dropped.
     p.warning = p.action.as_ref().and_then(|a| warn_about(a, snaps, &p.eligible));

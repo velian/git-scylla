@@ -172,6 +172,23 @@ flowchart LR
     plan --> view --> pv
 ```
 
+### Families
+
+A repository and its linked worktrees share one git directory, and three
+rules in a plan follow from that. They are rules across the rows of a plan,
+not about any one repository, so they run after the gate rather than in it.
+
+- **One member per family** fetches, and one is dev tagged: a fetch is every
+  member's, and every member would work out the same next tag. The member is
+  the main checkout when it is in the plan, otherwise the first by path; the
+  others are `FetchedWithFamily` or `TaggedWithFamily`.
+- **A branch checked out in another worktree** is skipped up front for
+  Checkout, Checkout Default and Sync Default, as `CheckedOutElsewhere`, since
+  git would refuse it. When two rows of the plan want the same branch, the
+  main checkout gets it, otherwise the first by path. This runs after both
+  passes of the gate, because a sync or a switch to the default branch names
+  its branch only once resolving has named the trunk.
+
 `policy::evaluate` is the one gate every action passes through. Most actions
 are blocked by a stale snapshot, a bare repository, an operation already in
 progress, a detached HEAD, or a dirty worktree; `Fetch` is exempt from all

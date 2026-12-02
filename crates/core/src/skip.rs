@@ -34,6 +34,15 @@ pub enum SkipReason {
     /// Another member of this repository's family fetches in this plan, and a
     /// family shares one set of remote refs, so that one fetch is this one's.
     FetchedWithFamily(RepoId),
+    /// Git refuses to check out a branch another worktree of the family has
+    /// checked out, or one another member of this plan is given.
+    CheckedOutElsewhere {
+        branch: String,
+        worktree: RepoId,
+    },
+    /// The family shares its tags, so every member would compute the same
+    /// next name: one member is tagged for all of them.
+    TaggedWithFamily(RepoId),
 }
 
 impl std::fmt::Display for SkipReason {
@@ -69,6 +78,12 @@ impl std::fmt::Display for SkipReason {
                 f.write_str("HEAD moved after the job; undoing would discard newer work")
             }
             SkipReason::FetchedWithFamily(by) => write!(f, "fetched together with {by}"),
+            SkipReason::CheckedOutElsewhere { branch, worktree } => {
+                write!(f, "branch {branch} is checked out in {worktree}")
+            }
+            SkipReason::TaggedWithFamily(by) => {
+                write!(f, "tags are shared with {by}, which is tagged instead")
+            }
         }
     }
 }
@@ -101,6 +116,11 @@ mod tests {
             SkipReason::NoDefaultBranch,
             SkipReason::HeadMoved,
             SkipReason::FetchedWithFamily(RepoId::from_canonical("/r/main")),
+            SkipReason::CheckedOutElsewhere {
+                branch: "main".into(),
+                worktree: RepoId::from_canonical("/r/wt"),
+            },
+            SkipReason::TaggedWithFamily(RepoId::from_canonical("/r/main")),
         ]
     }
 
@@ -108,7 +128,7 @@ mod tests {
     fn every_variant_is_covered_by_the_test_corpus() {
         let seen: std::collections::HashSet<_> =
             all_reasons().iter().map(std::mem::discriminant).collect();
-        assert_eq!(seen.len(), 21, "SkipReason has a variant with no test coverage");
+        assert_eq!(seen.len(), 23, "SkipReason has a variant with no test coverage");
     }
 
     #[test]
