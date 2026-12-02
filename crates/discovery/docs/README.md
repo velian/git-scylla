@@ -68,6 +68,22 @@ flowchart TD
     CL -->|not a repository| DESC["descend"]
 ```
 
+### Two sources
+
+The walk finds repositories; each main repository's **worktree list** finds
+its linked worktrees. When a normal or bare repository is accepted, the walk
+also reads `<git dir>/worktrees/*/gitdir`, the list `git worktree list`
+reads, and emits every worktree it names, wherever that worktree sits on
+disk. That reaches worktrees the walk never would: inside the main checkout
+(pruned when not nested) and outside every scan root.
+
+- An entry whose folder is gone, one `git worktree prune` would remove, is
+  skipped without an error.
+- A worktree reached by both sources is emitted once; whichever reaches it
+  first wins, and the other is ignored.
+- A worktree whose main repository is not found is still found by the walk,
+  and is still `Worktree { main }`. The main repository is never added.
+
 Traversal is single-threaded and depth-first, so a directory is always
 classified before its children are visited, and the prune decision for a
 child never races the classification of its parent. `--nested` controls
@@ -87,6 +103,7 @@ flowchart TD
     C --> P{"resolved path, below<br/>the owner's .git"}
     P -->|"worktrees/&lt;id&gt;"| WT["RepoKind::Worktree { main }"]
     P -->|"modules/&lt;name&gt;"| SUB["RepoKind::Submodule { parent }"]
+    P -->|"no .git, but a bare<br/>repository's worktrees/&lt;id&gt;"| WT
     P -->|anything else| N
 ```
 
@@ -95,9 +112,11 @@ for a linked worktree. The owning repository is the parent of the first
 `.git` directory that resolved path runs through, and the kind is decided
 only from what follows that `.git`. The directories above the owner are the
 user's to name: a repository under a directory called `worktrees` or `modules`
-still has submodules and linked worktrees of the right kind. If the owner
-cannot be resolved to a `RepoId`, the entry falls back to `RepoKind::Normal`
-rather than being dropped.
+still has submodules and linked worktrees of the right kind. A bare repository has
+no `.git`, so a path with none is a worktree when it is `<owner>/worktrees/<id>`
+and the owner is itself a bare repository: `foo.git/worktrees/x` is
+`Worktree { main: foo.git }`. If the owner cannot be resolved to a `RepoId`,
+the entry falls back to `RepoKind::Normal` rather than being dropped.
 
 A `.git` directory is never itself classified, bare or otherwise, and is
 never descended into.
@@ -145,6 +164,10 @@ already canonical: roots are canonicalized up front and `follow_links(false)`
 means no path component below them is ever a symlink.
 
 ## Testing
+
+`tests/worktrees.rs` builds linked worktrees with real `git` and covers both
+sources: inside the main checkout, outside the roots, pruned, reached twice,
+of a bare repository, and without their main repository.
 
 `tests/fixtures.rs` walks the shared fixture set from `git-scylla-testkit`
 and asserts the exact set of discoverable paths and their kinds, with and

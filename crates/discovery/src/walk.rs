@@ -1,5 +1,6 @@
 use crate::skip::{is_git_dir, is_hard_skipped, looks_dataless};
 use git_scylla_core::{RepoId, RepoKind};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,12 @@ pub struct Walker {
 
 #[derive(Default)]
 struct Found {
+    /// Every repository emitted so far, which also prunes the walk below each
+    /// one when it is not nested.
     roots: Vec<PathBuf>,
+    /// The same paths, for the duplicate test: a linked worktree can be
+    /// reached both by the walk and through its main repository's list.
+    seen: HashSet<PathBuf>,
 }
 
 impl Walker {
@@ -95,7 +101,6 @@ impl Walker {
         usable.dedup();
 
         let found = Arc::new(Mutex::new(Found::default()));
-        let count = Arc::new(Mutex::new(0usize));
 
         for root in &usable {
             if excluded(root, &usable) {
@@ -104,7 +109,7 @@ impl Walker {
             if !self.opts.nested && covered(&found, root) {
                 continue;
             }
-            accept(root, &found, &count, &tx);
+            accept(root, &found, &tx);
         }
 
         let mut builder = ignore::WalkBuilder::new(&usable[0]);
@@ -123,7 +128,6 @@ impl Walker {
         let nested = self.opts.nested;
         let stop = Arc::clone(&self.stop);
         let f = Arc::clone(&found);
-        let c = Arc::clone(&count);
         let sender = tx.clone();
 
         builder.filter_entry(move |entry| {
@@ -141,7 +145,7 @@ impl Walker {
             if !nested && covered(&f, path) {
                 return false;
             }
-            accept(path, &f, &c, &sender);
+            accept(path, &f, &sender);
             true
         });
 
@@ -160,7 +164,7 @@ impl Walker {
             fatal.push(DiscoveryError::MoreUnreadable(unreadable - MAX_UNREADABLE));
         }
 
-        let n = *count.lock().expect("discovery state poisoned");
+        let n = found.lock().expect("discovery state poisoned").seen.len();
         Walked { found: n, roots: usable, errors: fatal }
     }
 }
@@ -196,16 +200,68 @@ fn covered(found: &Mutex<Found>, dir: &Path) -> bool {
     found.lock().expect("discovery state poisoned").roots.iter().any(|r| dir.starts_with(r))
 }
 
-fn accept(dir: &Path, found: &Mutex<Found>, count: &Mutex<usize>, tx: &UnboundedSender<RepoFound>) {
+/// Classify `dir`, emit it if it is a repository, and emit the linked
+/// worktrees its worktree list names, wherever they are.
+fn accept(dir: &Path, found: &Mutex<Found>, tx: &UnboundedSender<RepoFound>) {
     let Some((kind, per_worktree_dir)) = classify(dir) else { return };
-    found.lock().expect("discovery state poisoned").roots.push(dir.to_path_buf());
-    *count.lock().expect("discovery state poisoned") += 1;
+    let owns_list = matches!(kind, RepoKind::Normal | RepoKind::Bare);
+    emit(dir, kind, per_worktree_dir.clone(), found, tx);
+    if !owns_list {
+        return;
+    }
+    for wt in listed_worktrees(&per_worktree_dir) {
+        if let Some((kind @ RepoKind::Worktree { .. }, per_worktree_dir)) = classify(&wt) {
+            emit(&wt, kind, per_worktree_dir, found, tx);
+        }
+    }
+}
+
+fn emit(
+    dir: &Path,
+    kind: RepoKind,
+    per_worktree_dir: PathBuf,
+    found: &Mutex<Found>,
+    tx: &UnboundedSender<RepoFound>,
+) {
+    let mut f = found.lock().expect("discovery state poisoned");
+    if !f.seen.insert(dir.to_path_buf()) {
+        return;
+    }
+    f.roots.push(dir.to_path_buf());
+    drop(f);
     let _ = tx.send(RepoFound {
         id: RepoId::from_canonical(dir),
         path: dir.to_path_buf(),
         kind,
         per_worktree_dir,
     });
+}
+
+/// The working directories of the linked worktrees a main repository lists:
+/// `<git dir>/worktrees/*/gitdir`, the list `git worktree list` reads.
+///
+/// Each `gitdir` names the worktree's `.git` file, absolute or (with
+/// `worktree.useRelativePaths`) relative to the entry. An entry whose folder
+/// is gone, one `git worktree prune` would remove, is left out. Paths are
+/// canonical, as every path the walk emits is.
+fn listed_worktrees(git_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(git_dir.join("worktrees")) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let admin = e.path();
+            let contents = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+            let target = Path::new(contents.trim());
+            if target.as_os_str().is_empty() {
+                return None;
+            }
+            let dot_git =
+                if target.is_absolute() { target.to_path_buf() } else { admin.join(target) };
+            dot_git.parent()?.canonicalize().ok().filter(|p| p.is_dir())
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 fn classify(dir: &Path) -> Option<(RepoKind, PathBuf)> {
@@ -235,7 +291,9 @@ fn classify_git_file(dir: &Path, dot_git: &Path) -> Option<(RepoKind, PathBuf)> 
         Some((owner, Placement::Module)) => {
             RepoId::new(owner).map_or(RepoKind::Normal, |parent| RepoKind::Submodule { parent })
         }
-        None => RepoKind::Normal,
+        None => bare_owner_of(&per_worktree_dir)
+            .and_then(|owner| RepoId::new(owner).ok())
+            .map_or(RepoKind::Normal, |main| RepoKind::Worktree { main }),
     };
     Some((kind, per_worktree_dir))
 }
@@ -271,6 +329,19 @@ fn owner_of(git_dir: &Path) -> Option<(PathBuf, Placement)> {
         _ => return None,
     };
     Some((owner, placement))
+}
+
+/// The bare repository whose `worktrees/<id>` is `git_dir`, if it is one.
+///
+/// A bare repository has no `.git` for [`owner_of`] to find, so its linked
+/// worktrees are recognised by the owner itself being bare.
+fn bare_owner_of(git_dir: &Path) -> Option<&Path> {
+    let list = git_dir.parent()?;
+    if list.file_name()? != "worktrees" {
+        return None;
+    }
+    let owner = list.parent()?;
+    classify_bare(owner).map(|_| owner)
 }
 
 fn classify_bare(dir: &Path) -> Option<(RepoKind, PathBuf)> {
