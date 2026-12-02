@@ -110,6 +110,19 @@ export function selectable(lines: Line[]): RepoId[] {
   return lines.filter((l) => !l.dimmed).map((l) => l.row.id);
 }
 
+/**
+ * Rows a selection must drop: a parent dimmed as context, and the worktrees
+ * under a collapsed parent. A plan acts only on rows that can be picked.
+ */
+export function unselectable(lines: Line[], rows: RepoRow[]): Set<RepoId> {
+  const out = new Set<RepoId>();
+  for (const l of lines) {
+    if (l.dimmed) out.add(l.row.id);
+    if (l.family?.collapsed) for (const id of worktreesOf(rows, l.row.id)) out.add(id);
+  }
+  return out;
+}
+
 /** The worktrees `parent` has among `rows`, shown or not. */
 export function worktreesOf(rows: RepoRow[], parent: RepoId): RepoId[] {
   return rows.filter((r) => mainOf(r) === parent).map((r) => r.id);

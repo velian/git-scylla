@@ -276,6 +276,58 @@ async fn of_two_members_wanting_the_trunk_the_main_checkout_gets_it() {
     assert!(jobs.iter().all(|j| !matches!(j.state, JobState::Failed { .. })), "{jobs:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_main_repositorys_head_holds_no_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    git(&dir, &["init", "-b", "main", "seed"]);
+    git(&dir.join("seed"), &["commit", "--allow-empty", "-m", "c1"]);
+    let repos = dir.join("repos");
+    std::fs::create_dir_all(&repos).unwrap();
+    git(&repos, &["clone", "--bare", dir.join("seed").to_str().unwrap(), "foo.git"]);
+    git(&repos.join("foo.git"), &["worktree", "add", "../wt", "-b", "wt"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![repos], false).await.unwrap().snapshots;
+    assert_eq!(by_name(&snaps, "foo.git").branch(), Some("main"));
+
+    let checkout = Action::Checkout { rev: "main".into(), create: false };
+    let plan = h.plan(checkout, only(&snaps, &["wt"])).await.unwrap();
+    assert_eq!(eligible(&plan), vec!["wt"], "{:?}", plan.skipped);
+    let jobs = run(&h, plan).await;
+    assert!(jobs.iter().all(|j| j.state == JobState::Ok), "{jobs:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_does_not_check_out_a_branch_a_sibling_took_since() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["wt"]);
+    let main = root.join("main");
+    git(&main, &["branch", "side"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+
+    let checkout = Action::Checkout { rev: "side".into(), create: false };
+    let mut events = h.subscribe();
+    let batch = h
+        .start_batch(h.plan(checkout, only(&snaps, &["main"])).await.unwrap(), JobOrigin::User)
+        .await
+        .unwrap();
+    while !matches!(events.recv().await, Ok(Event::BatchDone { id, .. }) if id == batch) {}
+    // The worktree takes the branch the undo would go back to.
+    git(&root.join("wt"), &["checkout", "main"]);
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+
+    let undo = h.plan_undo(batch).await.unwrap();
+    assert_eq!(eligible(&undo), Vec::<&str>::new());
+    assert_eq!(
+        skip_of(&undo, &snaps, "main"),
+        Some(SkipReason::CheckedOutElsewhere {
+            branch: "main".into(),
+            worktree: by_name(&snaps, "wt").id.clone(),
+        })
+    );
+}
+
 // ---- dev tag runs once per family --------------------------------------
 
 fn dev_tag() -> Action {

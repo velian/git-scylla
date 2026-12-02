@@ -978,6 +978,16 @@ impl Actor {
             wait.fresh.iter().filter_map(|r| self.snapshots.get(r).cloned()).collect();
         snaps.sort_by(|a, b| a.path.cmp(&b.path));
         let t = crate::plan::undo(&wait.jobs, &snaps, SystemTime::now(), &self.config.policy);
+        // Resolving checks each branch against the family's other members,
+        // which the undo itself does not touch.
+        let families: HashSet<RepoId> = snaps.iter().map(|s| s.family().clone()).collect();
+        let siblings: Vec<RepoSnapshot> = self
+            .snapshots
+            .values()
+            .filter(|s| families.contains(s.family()) && !wait.fresh.contains(&s.id))
+            .cloned()
+            .collect();
+        snaps.extend(siblings);
         self.spawn_resolve(t, snaps, wait.reply);
     }
 

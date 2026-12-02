@@ -43,7 +43,7 @@ app read and write separate files inside it (`last-run.json`, `config.json`).
 | [`events`](../src/events.rs) | Forwarding engine events to the webview, batched |
 | [`menu`](../src/menu.rs) | The native menu bar and its commands |
 | [`watch`](../src/watch.rs) | Starting the filesystem watcher and keeping its index current |
-| [`config`](../src/config.rs) | `Config`: roots, editor, terminal, custom commands — read and written to disk |
+| [`config`](../src/config.rs) | `Config`: roots, editor, terminal, custom commands, how worktrees start and which parents are collapsed — read and written to disk |
 | [`row`](../src/row.rs) | `RepoRow`: a snapshot projected for the grid |
 | [`handoff`](../src/handoff.rs) | Opening a repository in Finder, an editor, or a terminal |
 | [`error`](../src/error.rs) | `BridgeError`: the shape every failed command takes on the wire |
@@ -72,7 +72,7 @@ Three groups of commands are not passthroughs:
 
 - **Roots and settings** (`get_config`, `add_root`, `remove_root`,
   `set_editor`, `set_terminal`, `put_custom`, `remove_custom`,
-  `acknowledge_custom`) read and write `Config` through `App`. The engine has
+  `acknowledge_custom`, `set_worktrees_start`, `set_collapsed`) read and write `Config` through `App`. The engine has
   no concept of a configured working set; persisting one is this crate's job.
 - **`pick_root_dir`** drives Tauri's native folder picker. It is not an engine
   operation — the engine has no business knowing about a dialog.
@@ -216,7 +216,10 @@ repository is watched, so it falls back to judging snapshot age.
 
 ## Config and persistence
 
-`Config` holds `roots`, `editor`, `terminal`, and named `custom` commands. It
+`Config` holds `roots`, `editor`, `terminal`, named `custom` commands,
+`worktrees_start` (whether a parent's worktrees start expanded or collapsed)
+and `collapsed` (each parent the user opened or closed). Changing
+`worktrees_start` forgets every parent's own setting. It
 serializes to `config.json` under the state directory `git-scylla-store`
 resolves, written atomically.
 

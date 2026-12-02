@@ -10,7 +10,7 @@ import { PlanSheet } from "./PlanSheet";
 import { Drawer } from "./Drawer";
 import { Settings } from "./Settings";
 import { Help } from "./Help";
-import { arrange, selectable } from "./families";
+import { arrange, selectable, unselectable } from "./families";
 import * as jobs from "./jobs";
 import type { BatchView } from "./jobs";
 import type {
@@ -312,10 +312,20 @@ export default function App() {
   );
   // What select-all takes: the rows on screen, not a worktree under a
   // collapsed parent or a parent dimmed as context for a matching worktree.
-  const visible = useMemo(
-    () => selectable(arrange(repos, matching, sort, isCollapsed)),
+  const lines = useMemo(
+    () => arrange(repos, matching, sort, isCollapsed),
     [repos, matching, sort, isCollapsed],
   );
+  const visible = useMemo(() => selectable(lines), [lines]);
+  // A filter that dims a selected parent, or a collapse that hides selected
+  // worktrees, takes them out of the selection.
+  useEffect(() => {
+    const drop = unselectable(lines, repos);
+    setSelected((prev) => {
+      const next = new Set([...prev].filter((id) => !drop.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [lines, repos]);
   const shownRef = useRef(visible);
   shownRef.current = visible;
   const sheetRef = useRef(sheet);

@@ -2,7 +2,9 @@
 
 use crate::policy::{evaluate, family_leaders, Eligibility, Policy};
 use crate::Selection;
-use git_scylla_core::{template, Action, PullMode, RepoId, RepoSnapshot, ResetMode, SkipReason};
+use git_scylla_core::{
+    template, Action, PullMode, RepoId, RepoKind, RepoSnapshot, ResetMode, SkipReason,
+};
 use git_scylla_core::{undoability, Job, JobState, Undoable};
 use git_scylla_probe::{RefAnswer, RefError, RefQuery};
 use serde::{Deserialize, Serialize};
@@ -187,6 +189,8 @@ fn held_branches(
     for ((family, branch), rows) in &wanting {
         let holder = snaps
             .iter()
+            // Git ignores a bare repository's HEAD here: nothing is checked out.
+            .filter(|s| s.kind != RepoKind::Bare)
             .filter(|s| s.family() == *family && s.branch() == Some(*branch))
             .map(|s| &s.id)
             .min();

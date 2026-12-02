@@ -174,7 +174,7 @@ flowchart LR
 
 ### Families
 
-A repository and its linked worktrees share one git directory, and three
+A repository and its linked worktrees share one git directory, and two
 rules in a plan follow from that. They are rules across the rows of a plan,
 not about any one repository, so they run after the gate rather than in it.
 
@@ -187,7 +187,9 @@ not about any one repository, so they run after the gate rather than in it.
   git would refuse it. When two rows of the plan want the same branch, the
   main checkout gets it, otherwise the first by path. This runs after both
   passes of the gate, because a sync or a switch to the default branch names
-  its branch only once resolving has named the trunk.
+  its branch only once resolving has named the trunk. A bare main repository
+  holds no branch, as git ignores its HEAD here. An undo resolves against the
+  family's other members too, not only the repositories it touches.
 
 `policy::evaluate` is the one gate every action passes through. Most actions
 are blocked by a stale snapshot, a bare repository, an operation already in

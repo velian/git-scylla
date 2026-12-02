@@ -40,7 +40,7 @@ know it exists, and vice versa.
 | [`Compose.tsx`](../Compose.tsx) | Small forms for actions that need input first |
 | [`PlanSheet.tsx`](../PlanSheet.tsx) | The confirmation dialog |
 | [`Drawer.tsx`](../Drawer.tsx) | Running and finished batches, and job transcripts |
-| [`Settings.tsx`](../Settings.tsx) | Editor, terminal, and custom-command configuration |
+| [`Settings.tsx`](../Settings.tsx) | Editor, terminal, custom-command and worktree configuration |
 | [`useDismiss.ts`](../useDismiss.ts) | Shared click-outside/Escape handling for popovers |
 
 ## Bindings
@@ -156,7 +156,8 @@ from rows, the filter's matches, the sort and the collapse state to the lines
 
 What select-all takes, and so what a filter-driven plan acts on, is
 `families.selectable`: the lines on screen less the dimmed ones. Collapsing a
-parent also drops its worktrees from the selection. The keyboard cursor moves
+parent, or a filter that dims a selected parent, drops those rows from the
+selection (`families.unselectable`). The keyboard cursor moves
 through the same lines; ← and → close and open the parent under it.
 
 Collapse state is in the config: `worktrees_start` (Settings, "Worktrees

@@ -1,4 +1,4 @@
-/** The custom-command editor, plus editor/terminal configuration. */
+/** The custom-command editor, plus editor, terminal and worktree configuration. */
 import { useEffect, useState } from "react";
 import { engine } from "./engine/client";
 import type { CustomCommand, WorktreesStart } from "./bindings";

@@ -1,6 +1,6 @@
 /** Tests how rows are grouped into families, ordered, filtered and collapsed. */
 import { describe, expect, it } from "vitest";
-import { arrange, selectable, type Line } from "./families";
+import { arrange, selectable, unselectable, type Line } from "./families";
 import type { RepoId, RepoRow } from "./bindings";
 
 const RANK = { conflict: 0, behind: 3, dirty: 5, clean: 7 } as const;
@@ -167,5 +167,18 @@ describe("collapsing", () => {
     expect(shape(lines)).toEqual(["app", "lib", "  lib-wt"]);
     expect(lines[0].family?.collapsed).toBe(true);
     expect(lines[1].family?.collapsed).toBe(false);
+  });
+});
+
+describe("what may not stay selected", () => {
+  it("is a dimmed parent and the worktrees under a collapsed one", () => {
+    const rows = [...FAMILY, worktree("/w/lib-wt", "/w/lib")];
+    const matching = new Set(["/w/app-feature", "/w/lib", "/w/lib-wt"] as RepoId[]);
+    const lines = arrange(rows, matching, byName, (id) => id === "/w/lib");
+    expect([...unselectable(lines, rows)].sort()).toEqual(["/w/app", "/w/lib-wt"]);
+  });
+
+  it("is nothing when no row is dimmed or hidden by its family", () => {
+    expect(unselectable(arrange(FAMILY, null, byName, open), FAMILY).size).toBe(0);
   });
 });
