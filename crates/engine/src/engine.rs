@@ -1490,7 +1490,19 @@ impl Actor {
         match settled {
             Settled::Ran => {
                 self.sched.finished(repo);
-                self.request_probe(repo);
+                // A job can change what the whole family shares: a fetch moves
+                // the remote refs, a branch or stash the local ones. A member
+                // with a job of its own in flight is probed once that finishes.
+                let family = self.family_of(repo).clone();
+                let members: Vec<RepoId> = self
+                    .found
+                    .iter()
+                    .filter(|(id, f)| *id == repo || f.kind.family(id) == &family)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for member in members {
+                    self.request_probe(&member);
+                }
             }
             Settled::NotStarted => self.sched.finished(repo),
             Settled::NeverLaunched => {}

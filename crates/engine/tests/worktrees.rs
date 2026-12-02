@@ -138,3 +138,73 @@ async fn without_the_main_checkout_the_first_member_by_path_fetches() {
     assert_eq!(health("main"), health("a-wt"));
     assert_eq!(health("z-wt"), health("a-wt"));
 }
+
+// ---- a job refreshes its whole family ----------------------------------
+
+/// Poll the engine's rows until `ok` holds, or fail after a few seconds.
+async fn eventually(
+    h: &EngineHandle,
+    what: &str,
+    ok: impl Fn(&[RepoSnapshot]) -> bool,
+) -> Vec<RepoSnapshot> {
+    for _ in 0..100 {
+        let snaps = h.snapshot().await.unwrap();
+        if ok(&snaps) {
+            return snaps;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never true: {what}: {:#?}", h.snapshot().await.unwrap());
+}
+
+/// Push a commit to the family's origin from a separate clone.
+fn advance_origin(dir: &Path) {
+    let dir = dir.canonicalize().unwrap();
+    git(&dir, &["clone", dir.join("origin.git").to_str().unwrap(), "elsewhere"]);
+    let other = dir.join("elsewhere");
+    std::fs::write(other.join("a.txt"), "two\n").unwrap();
+    git(&other, &["commit", "-am", "c2"]);
+    git(&other, &["push", "origin", "main"]);
+}
+
+fn behind(s: &RepoSnapshot) -> Option<u32> {
+    s.upstream.as_ref().and_then(|u| u.behind())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_in_a_worktree_refreshes_the_main_repository_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["wt"]);
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    assert_eq!(behind(by_name(&snaps, "main")), Some(0));
+    advance_origin(tmp.path());
+
+    let plan =
+        h.plan(Action::Fetch { prune: true, tags: false }, only(&snaps, &["wt"])).await.unwrap();
+    let jobs = run(&h, plan).await;
+    assert_eq!(jobs[0].state, JobState::Ok, "{:?}", jobs[0].log);
+
+    eventually(&h, "main is one behind", |s| behind(by_name(s, "main")) == Some(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_outside_a_family_re_probes_only_its_own_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = family(tmp.path(), &["wt"]);
+    git(&root, &["init", "-b", "main", "loner"]);
+    std::fs::write(root.join("loner/b.txt"), "b\n").unwrap();
+    let h = Engine::start(config()).handle();
+    let snaps = h.scan_to_completion(vec![root.clone()], false).await.unwrap().snapshots;
+    let before = |n: &str| by_name(&snaps, n).probed_at;
+
+    let commit = Action::Commit { message: "m".into(), stage_all: true, no_verify: false };
+    let jobs = run(&h, h.plan(commit, only(&snaps, &["loner"])).await.unwrap()).await;
+    assert_eq!(jobs[0].state, JobState::Ok, "{:?}", jobs[0].log);
+
+    eventually(&h, "loner re-probed", |s| by_name(s, "loner").probed_at > before("loner")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = h.snapshot().await.unwrap();
+    assert_eq!(by_name(&after, "main").probed_at, before("main"));
+    assert_eq!(by_name(&after, "wt").probed_at, before("wt"));
+}

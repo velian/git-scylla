@@ -278,7 +278,7 @@ flowchart TD
     acquire["acquire:\nglobal permit, then host permit"]
     launch["Launch\n(permits held)"]
     run["runner::run_job\nforward steps, then reverse cleanup"]
-    settle["job_settled\nrelease permits, request re-probe"]
+    settle["job_settled\nrelease permits, re-probe the family"]
 
     ticket --> busy
     busy -->|yes| perrepo
@@ -292,6 +292,12 @@ semaphore caps concurrent network jobs to the same remote. Permits are
 acquired global-first, host-second, and the global permit is released
 immediately if the host is saturated — the fixed order rules out deadlock
 between the two.
+
+A finished job re-probes every member of its family the engine holds, not
+only its own repository: a fetch moves remote refs the members share, and a
+branch, tag or stash changes their shared local refs. A member busy with a job
+of its own is probed after that job, since an owed probe waits while its
+repository is busy.
 
 A family is a repository and its linked worktrees, which share one git
 directory; a repository with no worktrees is a family of one. The lock is the
