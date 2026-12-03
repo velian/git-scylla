@@ -616,11 +616,11 @@ impl Actor {
                 self.serve_cache(&roots);
                 let id = ScanId(self.next_scan);
                 self.next_scan += 1;
-                let walker = Walker::new(roots).options(WalkOptions {
+                let options = WalkOptions {
                     nested: nested || self.config.nested,
                     max_depth: self.config.max_depth,
-                });
-                let stop = walker.cancel_flag();
+                };
+                let stop = self.start_walk(roots, options, Some(id));
                 self.scans.insert(
                     id,
                     ScanRun {
@@ -632,38 +632,6 @@ impl Actor {
                         pending: HashSet::new(),
                     },
                 );
-
-                let (found_tx, mut found_rx) = mpsc::unbounded_channel();
-                let internal = self.internal.clone();
-                let walk = tokio::task::spawn_blocking(move || {
-                    let walked = walker.walk(found_tx);
-                    let looked = Looked::after(&walked);
-                    (walked.errors, looked)
-                });
-                tokio::spawn(async move {
-                    while let Some(f) = found_rx.recv().await {
-                        if internal
-                            .send(Internal::Found { scan: Some(id), found: f })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let (errors, looked) = match walk.await {
-                        Ok(walked) => walked,
-                        Err(e) => (
-                            vec![DiscoveryError::Unreadable {
-                                path: PathBuf::new(),
-                                reason: format!("the walk task failed: {e}"),
-                            }],
-                            Looked::default(),
-                        ),
-                    };
-                    let _ = internal
-                        .send(Internal::WalkFinished { scan: Some(id), errors, looked })
-                        .await;
-                });
                 let _ = reply.send(id);
             }
 
@@ -1260,22 +1228,49 @@ impl Actor {
     }
 
     fn discover(&mut self, path: PathBuf) {
-        let walker = Walker::new(vec![path])
-            .options(WalkOptions { nested: self.config.nested, max_depth: self.config.max_depth });
+        let options = WalkOptions { nested: self.config.nested, max_depth: self.config.max_depth };
+        self.start_walk(vec![path], options, None);
+    }
+
+    /// Walk `roots`, reporting each repository found and then the walk's end,
+    /// attributed to `scan` if there is one. The one place a walk is started,
+    /// so a scan and a discover cannot come to differ in what they report.
+    ///
+    /// Returns the flag that stops the walk.
+    fn start_walk(
+        &self,
+        roots: Vec<PathBuf>,
+        options: WalkOptions,
+        scan: Option<ScanId>,
+    ) -> Arc<AtomicBool> {
+        let walker = Walker::new(roots).options(options);
+        let stop = walker.cancel_flag();
         let (found_tx, mut found_rx) = mpsc::unbounded_channel();
         let internal = self.internal.clone();
-        let walk = tokio::task::spawn_blocking(move || walker.walk(found_tx));
+        let walk = tokio::task::spawn_blocking(move || {
+            let walked = walker.walk(found_tx);
+            let looked = Looked::after(&walked);
+            (walked.errors, looked)
+        });
         tokio::spawn(async move {
-            while let Some(f) = found_rx.recv().await {
-                if internal.send(Internal::Found { scan: None, found: f }).await.is_err() {
+            while let Some(found) = found_rx.recv().await {
+                if internal.send(Internal::Found { scan, found }).await.is_err() {
                     return;
                 }
             }
-            let errors = walk.await.map(|walked| walked.errors).unwrap_or_default();
-            // Only a scan removes cached rows, so there is nothing to vouch for.
-            let looked = Looked::default();
-            let _ = internal.send(Internal::WalkFinished { scan: None, errors, looked }).await;
+            let (errors, looked) = match walk.await {
+                Ok(walked) => walked,
+                Err(e) => (
+                    vec![DiscoveryError::Unreadable {
+                        path: PathBuf::new(),
+                        reason: format!("the walk task failed: {e}"),
+                    }],
+                    Looked::default(),
+                ),
+            };
+            let _ = internal.send(Internal::WalkFinished { scan, errors, looked }).await;
         });
+        stop
     }
 
     fn sorted_snapshots(&self) -> Vec<RepoSnapshot> {
