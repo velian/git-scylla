@@ -9,18 +9,19 @@ use crate::policy::{
 use crate::probe_traffic::{ProbeTraffic, Why};
 use crate::route::{KernelRoutes, Route};
 use crate::runner::run_job;
+use crate::scans::{self, Looked, Progress, Scans};
 use crate::sched::{Limits, Permits, Scheduler, Ticket};
 use crate::Selection;
 use git_scylla_core::{
     looks_offline, Action, Batch, BatchId, BatchSummary, FetchHealth, FetchSchedule, Job, JobId,
     JobOrigin, JobState, LogLine, Network, ProbeOutcome, RepoId, RepoKind, RepoSnapshot, Stream,
 };
-use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walked, Walker};
+use git_scylla_discovery::{DiscoveryError, RepoFound, WalkOptions, Walker};
 use git_scylla_probe::{GitCliProbe, Probe, ProbeRequest, RefQuery, RefRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
@@ -33,11 +34,6 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// How many events a subscriber can fall behind by before it starts losing
 /// them, oldest first, and is told so with `RecvError::Lagged`.
 pub const EVENT_BACKLOG: usize = 4096;
-
-/// How many settled scans the engine remembers the outcome of. Enough for a
-/// caller that lost a `ScanDone` to ask about its own scan, which settled
-/// moments ago; not a history anyone reads.
-const SCAN_HISTORY: usize = 16;
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[derive(
@@ -408,25 +404,6 @@ impl Engine {
     }
 }
 
-struct ScanRun {
-    stop: Arc<AtomicBool>,
-    walk_done: bool,
-    looked: Looked,
-    errors: Vec<DiscoveryError>,
-    accepted: HashSet<RepoId>,
-    pending: HashSet<RepoId>,
-}
-
-impl ScanRun {
-    fn settled(&self) -> bool {
-        self.walk_done && self.pending.is_empty()
-    }
-
-    fn probed(&self) -> usize {
-        self.accepted.len() - self.pending.len()
-    }
-}
-
 /// An undo plan waiting for the repositories its batch touched to be probed
 /// again.
 ///
@@ -471,10 +448,8 @@ struct Actor {
     found: HashMap<RepoId, RepoFound>,
     jobs: HashMap<JobId, Job>,
     batches: HashMap<BatchId, BatchRun>,
-    scans: HashMap<ScanId, ScanRun>,
+    scans: Scans,
     undos: HashMap<u64, UndoWait>,
-    /// The most recent settled scans and their errors, oldest first.
-    settled_scans: VecDeque<(ScanId, Vec<DiscoveryError>)>,
 
     sched: Scheduler,
     held: HashMap<JobId, Permits>,
@@ -488,7 +463,6 @@ struct Actor {
     /// is covering the directory it sits in.
     watched: HashSet<RepoId>,
 
-    scan_settled: bool,
     background_done: VecDeque<JobId>,
     /// Whether this machine can reach anything, folded from finished fetches.
     network: Reachability,
@@ -525,15 +499,13 @@ impl Actor {
             found: HashMap::new(),
             jobs: HashMap::new(),
             batches: HashMap::new(),
-            scans: HashMap::new(),
+            scans: Scans::new(),
             undos: HashMap::new(),
-            settled_scans: VecDeque::new(),
             sched,
             held: HashMap::new(),
             stopping: CancellationToken::new(),
             traffic: ProbeTraffic::new(PROBE_INTERVAL),
             watched: HashSet::new(),
-            scan_settled: false,
             background_done: VecDeque::new(),
             network: Reachability::default(),
             from_cache: HashSet::new(),
@@ -621,25 +593,11 @@ impl Actor {
                     max_depth: self.config.max_depth,
                 };
                 let stop = self.start_walk(roots, options, Some(id));
-                self.scans.insert(
-                    id,
-                    ScanRun {
-                        stop,
-                        walk_done: false,
-                        looked: Looked::default(),
-                        errors: Vec::new(),
-                        accepted: HashSet::new(),
-                        pending: HashSet::new(),
-                    },
-                );
+                self.scans.started(id, stop);
                 let _ = reply.send(id);
             }
 
-            Cmd::CancelScan { id } => {
-                if let Some(scan) = self.scans.get(&id) {
-                    scan.stop.store(true, Ordering::Relaxed);
-                }
-            }
+            Cmd::CancelScan { id } => self.scans.cancel(id),
 
             Cmd::Plan { action, sel, reply } => {
                 let now = SystemTime::now();
@@ -760,17 +718,7 @@ impl Actor {
             }
 
             Cmd::ScanStatus { id, reply } => {
-                let status = if self.scans.contains_key(&id) {
-                    ScanStatus::Running
-                } else {
-                    self.settled_scans
-                        .iter()
-                        .find(|(scan, _)| *scan == id)
-                        .map_or(ScanStatus::Unknown, |(_, errors)| {
-                            ScanStatus::Settled(errors.clone())
-                        })
-                };
-                let _ = reply.send(status);
+                let _ = reply.send(self.scans.status(id));
             }
 
             Cmd::Jobs { batch, reply } => {
@@ -988,7 +936,7 @@ impl Actor {
         // the user is shown, and it must not go stale because fetching is off.
         self.observe_route(now);
 
-        if !self.scan_settled || !self.config.fetch.enabled {
+        if !self.scans.first_settled() || !self.config.fetch.enabled {
             return;
         }
         if self.user_batch_in_flight() {
@@ -1221,10 +1169,17 @@ impl Actor {
                 !busy
             })
             .collect();
-        if !removed.is_empty() {
-            self.cache_dirty = true;
-            self.emit(Event::ReposRemoved(removed));
+        if removed.is_empty() {
+            return;
         }
+        self.cache_dirty = true;
+        let progress: Vec<(ScanId, Progress)> =
+            removed.iter().flat_map(|id| self.scans.removed(id)).collect();
+        self.emit(Event::ReposRemoved(removed));
+        for (scan, progress) in progress {
+            self.emit_scan_progress(scan, progress);
+        }
+        self.settle_scans();
     }
 
     fn discover(&mut self, path: PathBuf) {
@@ -1333,9 +1288,7 @@ impl Actor {
     /// state at quit even when whoever is waiting for the exit gives up first.
     fn cancel_everything(&mut self) {
         self.stopping.cancel();
-        for scan in self.scans.values() {
-            scan.stop.store(true, Ordering::Relaxed);
-        }
+        self.scans.cancel_all();
         for ticket in self.sched.drain_queued(|_| true) {
             self.set_job_state(ticket.job, JobState::Cancelled);
             self.job_settled(ticket.job, &ticket.repo, Settled::NeverLaunched);
@@ -1431,13 +1384,10 @@ impl Actor {
             Internal::Found { scan, found } => {
                 let id = found.id.clone();
                 self.found.insert(id.clone(), found);
-                if let Some(run) = scan.and_then(|s| self.scans.get_mut(&s)) {
-                    run.accepted.insert(id.clone());
-                    run.pending.insert(id.clone());
-                }
+                let progress = scan.and_then(|s| Some((s, self.scans.found(s, &id)?)));
                 self.request_probe(&id);
-                if let Some(scan) = scan {
-                    self.emit_scan_progress(scan);
+                if let Some((scan, progress)) = progress {
+                    self.emit_scan_progress(scan, progress);
                 }
             }
 
@@ -1445,10 +1395,8 @@ impl Actor {
                 for e in &errors {
                     tracing::debug!(error = %e, "discovery");
                 }
-                if let Some(run) = scan.and_then(|s| self.scans.get_mut(&s)) {
-                    run.walk_done = true;
-                    run.looked = looked;
-                    run.errors = errors;
+                if let Some(scan) = scan {
+                    self.scans.walk_finished(scan, errors, looked);
                 }
                 self.settle_scans();
             }
@@ -1457,11 +1405,7 @@ impl Actor {
                 self.traffic.finished(&snap.id);
                 let mut snap = *snap;
                 let snap_id = snap.id.clone();
-                let waiting: Vec<ScanId> = self
-                    .scans
-                    .iter_mut()
-                    .filter_map(|(id, run)| run.pending.remove(&snap.id).then_some(*id))
-                    .collect();
+                let waiting = self.scans.probed(&snap.id);
                 // A probe can still be running when its repository is reported
                 // gone: deleting a directory touches the worktree, which asks
                 // for a re-probe, before the git directory goes. Its answer is
@@ -1477,8 +1421,8 @@ impl Actor {
                     self.cache_dirty = true;
                     self.emit(Event::ReposUpserted(vec![snap]));
                 }
-                for scan in waiting {
-                    self.emit_scan_progress(scan);
+                for (scan, progress) in waiting {
+                    self.emit_scan_progress(scan, progress);
                 }
                 self.settle_scans();
                 self.undo_probed(&snap_id, started);
@@ -1569,82 +1513,33 @@ impl Actor {
         }
     }
 
-    fn emit_scan_progress(&self, scan: ScanId) {
-        if let Some(run) = self.scans.get(&scan) {
-            self.emit(Event::ScanProgress {
-                scan,
-                found: run.accepted.len(),
-                probed: run.probed(),
-            });
-        }
+    fn emit_scan_progress(&self, scan: ScanId, progress: Progress) {
+        let Progress { found, probed } = progress;
+        self.emit(Event::ScanProgress { scan, found, probed });
     }
 
+    /// Announce every scan that has settled. Removing the cached rows a
+    /// settled scan did not confirm can settle another scan that was waiting
+    /// on one of them, which is announced in turn.
     fn settle_scans(&mut self) {
-        let done: Vec<ScanId> =
-            self.scans.iter().filter(|(_, r)| r.settled()).map(|(id, _)| *id).collect();
-        for id in done {
-            let Some(run) = self.scans.remove(&id) else { continue };
-            // A cancelled walk may have stopped anywhere, and from here one cut
-            // short cannot be told from one that had already finished.
-            let looked =
-                if run.stop.load(Ordering::Relaxed) { Looked::default() } else { run.looked };
-            let unconfirmed: Vec<RepoId> = self
-                .from_cache
-                .iter()
-                .filter(|id| self.snapshots.get(*id).is_some_and(|s| looked.covers(&s.path)))
-                .cloned()
-                .collect();
-            if !unconfirmed.is_empty() {
-                self.remove_repos(unconfirmed);
+        loop {
+            let settled = self.scans.take_settled();
+            if settled.is_empty() {
+                return;
             }
-            let errors = run.errors;
-            self.scan_settled = true;
-            self.settled_scans.push_back((id, errors.clone()));
-            if self.settled_scans.len() > SCAN_HISTORY {
-                self.settled_scans.pop_front();
+            for scans::Settled { id, errors, looked } in settled {
+                let unconfirmed: Vec<RepoId> = self
+                    .from_cache
+                    .iter()
+                    .filter(|id| self.snapshots.get(*id).is_some_and(|s| looked.covers(&s.path)))
+                    .cloned()
+                    .collect();
+                if !unconfirmed.is_empty() {
+                    self.remove_repos(unconfirmed);
+                }
+                self.emit(Event::ScanDone { scan: id, errors });
             }
-            self.emit(Event::ScanDone { scan: id, errors });
         }
-    }
-}
-
-/// Where a scan's walk looked, thoroughly enough that a cached row it did not
-/// find there can be taken to be gone.
-///
-/// Only such a row may be removed. Anywhere else, not finding a repository
-/// says nothing about it — a drive that is not mounted, a directory the walk
-/// could not read — and removing its row would throw away the one record of
-/// it, fetch health included, on the strength of not having looked.
-#[derive(Debug, Default)]
-struct Looked {
-    /// The roots the walk could open, canonical, as the rows' paths are.
-    roots: Vec<PathBuf>,
-    /// Directories under them that it could not read.
-    unread: Vec<PathBuf>,
-}
-
-impl Looked {
-    /// What a finished walk vouches for.
-    fn after(walked: &Walked) -> Self {
-        // Past its limit the walk counts unreadable directories without
-        // naming them, and one could be anywhere.
-        if walked.errors.iter().any(|e| matches!(e, DiscoveryError::MoreUnreadable(_))) {
-            return Self::default();
-        }
-        let unread = walked
-            .errors
-            .iter()
-            .filter_map(|e| match e {
-                DiscoveryError::Unreadable { path, .. } => Some(path.clone()),
-                _ => None,
-            })
-            .collect();
-        Self { roots: walked.roots.clone(), unread }
-    }
-
-    fn covers(&self, path: &Path) -> bool {
-        self.roots.iter().any(|r| path.starts_with(r))
-            && !self.unread.iter().any(|d| path.starts_with(d))
     }
 }
 

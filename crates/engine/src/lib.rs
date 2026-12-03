@@ -6,6 +6,7 @@ pub mod policy;
 pub mod probe_traffic;
 pub mod route;
 pub mod runner;
+mod scans;
 pub mod sched;
 pub mod selection;
 
