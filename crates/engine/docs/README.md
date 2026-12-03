@@ -136,11 +136,13 @@ subprocess wrapper, used by `runner`.
 | [`policy`](../src/policy.rs) | Pure eligibility rules and fetch backoff/quarantine — no I/O, no clock |
 | [`sched`](../src/sched.rs) | Admits queued jobs under global, per-host, and per-repo concurrency limits; `Limits::deadline_for` gives each action its deadline |
 | [`probe_traffic`](../src/probe_traffic.rs) | Decides which repositories are owed a probe, and debounces watcher-triggered ones |
+| [`scans`](../src/scans.rs) | What each running scan awaits, its progress, and when it settles; the last few settled scans |
+| [`startup_cache`](../src/startup_cache.rs) | When the startup cache is served, which cached rows a settled scan drops, and when it is written back |
 | [`runner`](../src/runner.rs) | Executes one job: an `Action`'s steps as git subprocesses, then reverse-order cleanup |
 | [`selection`](../src/selection.rs) | `Selection` — which repositories an action targets |
 
-`policy` and `sched` and `probe_traffic` hold state or logic with no I/O and
-no clock of their own; every input, including time, is a function argument.
+`policy`, `sched`, `probe_traffic`, `scans` and `startup_cache` hold state or
+logic with no I/O and no clock of their own; every input, including time, is a function argument.
 That is what makes them exhaustively testable by stating a situation rather
 than producing one.
 
@@ -358,9 +360,10 @@ discovery walk is started: a repository that appeared while history was lost
 is found by the next scan, not by the rescan.
 
 A probe's answer is stored only for a repository the engine still holds. One
-reported gone while its probe was running stays gone: the answer still counts
-towards any scan that was waiting on it, but it is not stored, not announced,
-and does not mark the startup cache for a write.
+reported gone while its probe was running stays gone: its answer is not
+stored, not announced, and does not mark the startup cache for a write. A scan
+that was waiting on it stops waiting when it is removed, since a probe owed to
+a removed repository may never start.
 
 ## Fetch scheduling
 

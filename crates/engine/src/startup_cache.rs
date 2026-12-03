@@ -27,8 +27,8 @@
 //! in.
 
 use crate::engine::CacheMode;
-use crate::scans::Looked;
 use git_scylla_core::RepoId;
+use git_scylla_discovery::{DiscoveryError, Walked};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -106,10 +106,49 @@ impl StartupCache {
     }
 }
 
+/// Where a scan's walk looked, thoroughly enough that a cached row it did not
+/// find there can be taken to be gone.
+///
+/// Only such a row may be removed. Anywhere else, not finding a repository
+/// says nothing about it — a drive that is not mounted, a directory the walk
+/// could not read — and removing its row would throw away the one record of
+/// it, fetch health included, on the strength of not having looked.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Looked {
+    /// The roots the walk could open, canonical, as the rows' paths are.
+    roots: Vec<PathBuf>,
+    /// Directories under them that it could not read.
+    unread: Vec<PathBuf>,
+}
+
+impl Looked {
+    /// What a finished walk vouches for.
+    pub fn after(walked: &Walked) -> Self {
+        // Past its limit the walk counts unreadable directories without
+        // naming them, and one could be anywhere.
+        if walked.errors.iter().any(|e| matches!(e, DiscoveryError::MoreUnreadable(_))) {
+            return Self::default();
+        }
+        let unread = walked
+            .errors
+            .iter()
+            .filter_map(|e| match e {
+                DiscoveryError::Unreadable { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        Self { roots: walked.roots.clone(), unread }
+    }
+
+    pub fn covers(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| path.starts_with(r))
+            && !self.unread.iter().any(|d| path.starts_with(d))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use git_scylla_discovery::Walked;
     use std::path::Path;
 
     fn repo(path: &str) -> RepoId {

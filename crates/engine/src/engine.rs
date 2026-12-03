@@ -9,9 +9,9 @@ use crate::policy::{
 use crate::probe_traffic::{ProbeTraffic, Why};
 use crate::route::{KernelRoutes, Route};
 use crate::runner::run_job;
-use crate::scans::{self, Looked, Progress, Scans};
+use crate::scans::{self, Progress, Scans};
 use crate::sched::{Limits, Permits, Scheduler, Ticket};
-use crate::startup_cache::StartupCache;
+use crate::startup_cache::{Looked, StartupCache};
 use crate::Selection;
 use git_scylla_core::{
     looks_offline, Action, Batch, BatchId, BatchSummary, FetchHealth, FetchSchedule, Job, JobId,
