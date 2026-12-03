@@ -26,7 +26,7 @@
 //! answer; the cache mode stays in the engine's configuration and is passed
 //! in.
 
-use crate::engine::CacheMode;
+use crate::handle::CacheMode;
 use git_scylla_core::RepoId;
 use git_scylla_discovery::{DiscoveryError, Walked};
 use std::collections::BTreeMap;

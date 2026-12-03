@@ -131,7 +131,8 @@ subprocess wrapper, used by `runner`.
 
 | Module | Role |
 |---|---|
-| [`engine`](../src/engine.rs) | The actor: `Cmd` in, `Event` out, owns all mutable state |
+| [`handle`](../src/handle.rs) | The public face: `Cmd`, `Event`, `Config`, `EngineHandle`, and `Engine`, which starts and stops the actor |
+| [`engine`](../src/engine.rs) | The actor: owns all mutable state, runs the loop, and dispatches each `Cmd` and internal message. Its methods are split by subject into [`engine/repos`](../src/engine/repos.rs) (walks, probes, invalidations, the cache file), [`engine/jobs`](../src/engine/jobs.rs) (batches and jobs), [`engine/fetch`](../src/engine/fetch.rs) (automatic fetching and the network verdict) and [`engine/planning`](../src/engine/planning.rs) (ref questions and undo waits) — more of `impl Actor`, not boundaries |
 | [`plan`](../src/plan.rs) | Turns an `Action` template, a `Selection`, and a set of snapshots into a `PlanTemplate`; `resolve` finishes one into a `Plan`; also `undo` |
 | [`policy`](../src/policy.rs) | Pure eligibility rules and fetch backoff/quarantine — no I/O, no clock |
 | [`sched`](../src/sched.rs) | Admits queued jobs under global, per-host, and per-repo concurrency limits; `Limits::deadline_for` gives each action its deadline |

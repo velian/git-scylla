@@ -20,7 +20,7 @@
 //! the settling it reports, and owns everything a scan's walk and probes
 //! share with the rest of the engine.
 
-use crate::engine::{ScanId, ScanStatus};
+use crate::handle::{ScanId, ScanStatus};
 use crate::startup_cache::Looked;
 use git_scylla_core::RepoId;
 use git_scylla_discovery::DiscoveryError;

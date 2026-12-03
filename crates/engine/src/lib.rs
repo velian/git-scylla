@@ -1,6 +1,7 @@
 //! The action engine: policy, planning, scheduling, job lifecycle.
 
-pub mod engine;
+mod engine;
+pub mod handle;
 pub mod plan;
 pub mod policy;
 pub mod probe_traffic;
@@ -11,7 +12,7 @@ pub mod sched;
 pub mod selection;
 mod startup_cache;
 
-pub use engine::{
+pub use handle::{
     BatchStatus, CacheMode, Cmd, Config, Engine, EngineHandle, Event, Gone, ScanId, ScanOutcome,
     ScanStatus, EVENT_BACKLOG,
 };
