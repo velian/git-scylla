@@ -9,6 +9,7 @@ pub mod runner;
 mod scans;
 pub mod sched;
 pub mod selection;
+mod startup_cache;
 
 pub use engine::{
     BatchStatus, CacheMode, Cmd, Config, Engine, EngineHandle, Event, Gone, ScanId, ScanOutcome,

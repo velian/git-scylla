@@ -11,6 +11,7 @@ use crate::route::{KernelRoutes, Route};
 use crate::runner::run_job;
 use crate::scans::{self, Looked, Progress, Scans};
 use crate::sched::{Limits, Permits, Scheduler, Ticket};
+use crate::startup_cache::StartupCache;
 use crate::Selection;
 use git_scylla_core::{
     looks_offline, Action, Batch, BatchId, BatchSummary, FetchHealth, FetchSchedule, Job, JobId,
@@ -467,10 +468,7 @@ struct Actor {
     /// Whether this machine can reach anything, folded from finished fetches.
     network: Reachability,
 
-    from_cache: HashSet<RepoId>,
-    cache_served: bool,
-    cache_dirty: bool,
-    cache_roots: Vec<PathBuf>,
+    cache: StartupCache,
 
     next_job: u64,
     next_batch: u64,
@@ -508,10 +506,7 @@ impl Actor {
             watched: HashSet::new(),
             background_done: VecDeque::new(),
             network: Reachability::default(),
-            from_cache: HashSet::new(),
-            cache_served: false,
-            cache_dirty: false,
-            cache_roots: Vec::new(),
+            cache: StartupCache::new(),
             next_job: 1,
             next_batch: 1,
             next_scan: 1,
@@ -1069,7 +1064,7 @@ impl Actor {
                 s.clone()
             })
             .collect();
-        self.cache_dirty = true;
+        self.cache.changed();
         // The member that ran is re-probed and announced anyway; the others
         // would otherwise show the old fetch until their next probe.
         let others: Vec<RepoSnapshot> = shared.into_iter().filter(|s| s.id != job.repo).collect();
@@ -1088,11 +1083,9 @@ impl Actor {
     }
 
     fn serve_cache(&mut self, roots: &[PathBuf]) {
-        self.cache_roots = roots.to_vec();
-        if self.config.cache == CacheMode::Off || self.cache_served {
+        if !self.cache.serve(self.config.cache, roots) {
             return;
         }
-        self.cache_served = true;
         let Some(cache) = git_scylla_store::Cache::load_for(roots) else { return };
         if cache.repos.is_empty() {
             return;
@@ -1100,29 +1093,19 @@ impl Actor {
         let mut repos = cache.repos;
         for snap in &mut repos {
             snap.from_cache = true;
-            self.from_cache.insert(snap.id.clone());
             self.snapshots.insert(snap.id.clone(), snap.clone());
         }
+        self.cache.served(repos.iter().map(|s| (s.id.clone(), s.path.as_path())));
         tracing::debug!(rows = repos.len(), "served the startup cache");
         self.emit(Event::ReposUpserted(repos));
     }
 
+    /// Write the startup cache, if a write is due. Every row the engine
+    /// holds goes in, those still from the cache as they were read.
     fn flush_cache(&mut self) {
-        if self.config.cache != CacheMode::ReadWrite
-            || !self.cache_dirty
-            || self.cache_roots.is_empty()
-        {
-            return;
-        }
-        self.cache_dirty = false;
-        // Rows still from the cache go back as they were read. Nothing has
-        // looked where they are, so this file is the only record of them —
-        // their fetch health included — and leaving them out would lose it
-        // as surely as removing them.
+        let Some(roots) = self.cache.write_due(self.config.cache) else { return };
         let repos: Vec<RepoSnapshot> = self.snapshots.values().cloned().collect();
-        if let Err(e) =
-            git_scylla_store::Cache::new(self.cache_roots.clone(), repos, SystemTime::now()).save()
-        {
+        if let Err(e) = git_scylla_store::Cache::new(roots, repos, SystemTime::now()).save() {
             tracing::warn!(%e, "could not write the startup cache");
         }
     }
@@ -1138,7 +1121,10 @@ impl Actor {
                     }
                 }
             }
-            Invalidation::Gone(ids) => self.remove_repos(ids),
+            Invalidation::Gone(ids) => {
+                self.remove_repos(ids);
+                self.settle_scans();
+            }
             Invalidation::Discover(path) => self.discover(path),
             // The backend lost history, so nothing says which repositories
             // changed: every one the engine holds is owed a definite probe,
@@ -1162,7 +1148,6 @@ impl Actor {
                 let busy = self.sched.is_busy(id);
                 if !busy {
                     self.snapshots.remove(id);
-                    self.from_cache.remove(id);
                     self.found.remove(id);
                     self.traffic.forget(id);
                 }
@@ -1172,14 +1157,13 @@ impl Actor {
         if removed.is_empty() {
             return;
         }
-        self.cache_dirty = true;
+        self.cache.removed(&removed);
         let progress: Vec<(ScanId, Progress)> =
             removed.iter().flat_map(|id| self.scans.removed(id)).collect();
         self.emit(Event::ReposRemoved(removed));
         for (scan, progress) in progress {
             self.emit_scan_progress(scan, progress);
         }
-        self.settle_scans();
     }
 
     fn discover(&mut self, path: PathBuf) {
@@ -1413,12 +1397,11 @@ impl Actor {
                 // would put back a row that every job would fail on. A scan
                 // waiting on it has still had its answer, so it may settle.
                 if self.found.contains_key(&snap.id) {
-                    self.from_cache.remove(&snap.id);
                     snap.fetch =
                         carried_health(self.snapshots.get(&snap.id), snap.fetch, &snap.outcome);
                     snap.watched = self.watched.contains(&snap.id);
                     self.snapshots.insert(snap.id.clone(), snap.clone());
-                    self.cache_dirty = true;
+                    self.cache.confirmed(&snap.id);
                     self.emit(Event::ReposUpserted(vec![snap]));
                 }
                 for (scan, progress) in waiting {
@@ -1518,9 +1501,9 @@ impl Actor {
         self.emit(Event::ScanProgress { scan, found, probed });
     }
 
-    /// Announce every scan that has settled. Removing the cached rows a
-    /// settled scan did not confirm can settle another scan that was waiting
-    /// on one of them, which is announced in turn.
+    /// Announce every scan that has settled, after removing the cached rows
+    /// it should have found and did not. That can settle another scan that
+    /// was waiting on one of them, which is announced in turn.
     fn settle_scans(&mut self) {
         loop {
             let settled = self.scans.take_settled();
@@ -1528,12 +1511,7 @@ impl Actor {
                 return;
             }
             for scans::Settled { id, errors, looked } in settled {
-                let unconfirmed: Vec<RepoId> = self
-                    .from_cache
-                    .iter()
-                    .filter(|id| self.snapshots.get(*id).is_some_and(|s| looked.covers(&s.path)))
-                    .cloned()
-                    .collect();
+                let unconfirmed = self.cache.unconfirmed(&looked);
                 if !unconfirmed.is_empty() {
                     self.remove_repos(unconfirmed);
                 }
