@@ -709,3 +709,70 @@ async fn a_rescan_during_a_job_probes_that_repository_once_the_job_finishes() {
     assert_eq!(counts[&busy], 2, "the busy repository was not probed once, after its job");
     assert_eq!(counts[&idle], 2);
 }
+
+// ---- a discover walk that fails ------------------------------------------
+
+/// Everything logged while it is the thread's subscriber, as text.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+// Single-threaded, so the actor runs on this thread and logs to this
+// thread's subscriber.
+#[tokio::test(flavor = "current_thread")]
+async fn a_discover_walk_that_fails_is_logged_as_a_scan_s_would_be_and_announces_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let log = Captured::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repos = clones(tmp.path(), 1);
+    let locked = repos.join("locked");
+    std::fs::create_dir_all(locked.join("inner")).unwrap();
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    h.scan_to_completion(vec![repos.clone()], false).await.unwrap();
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut events = h.subscribe();
+    h.invalidate(Invalidation::Discover(locked.clone())).await.unwrap();
+    settle(&h).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let text = log.text();
+    assert!(
+        text.lines().any(|l| l.contains("DEBUG git_scylla_engine")
+            && l.contains("discovery error=")
+            && l.contains("locked")),
+        "the walk's failure was not logged where a scan's is:\n{text}"
+    );
+    // A discover has no scan to carry its errors, so nothing is announced.
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, Event::ScanDone { .. } | Event::ScanProgress { .. }), "{event:?}");
+    }
+    assert_eq!(h.snapshot().await.unwrap().len(), 1);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), engine.shutdown()).await;
+    assert!(stopped.is_ok(), "a failed discover left the engine busy");
+}

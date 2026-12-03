@@ -468,3 +468,30 @@ async fn quitting_during_a_scan_stops_it_and_keeps_the_cached_rows() {
 fn names(snaps: &[git_scylla_core::RepoSnapshot]) -> Vec<String> {
     snaps.iter().map(|s| s.id.name().to_string()).collect()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_is_not_written_while_nothing_has_changed() {
+    let state = StateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = vec![repos(tmp.path(), 2)];
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    assert_eq!(h.scan_to_completion(roots.clone(), false).await.unwrap().snapshots.len(), 2);
+    let written = tokio::time::timeout(Duration::from_secs(10), async {
+        while git_scylla_store::Cache::load_for(&roots).is_none_or(|c| c.repos.len() != 2) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(written.is_ok(), "the scan was never written to the cache");
+
+    // Anything that writes the file again from here on thought something
+    // had changed. Longer than the write-back delay, then a stop, which
+    // writes if and only if something is owed.
+    std::fs::remove_file(state.path().join("cache.json")).unwrap();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!state.path().join("cache.json").exists(), "an idle engine rewrote the cache");
+    engine.shutdown().await;
+    assert!(!state.path().join("cache.json").exists(), "stopping rewrote an unchanged cache");
+}

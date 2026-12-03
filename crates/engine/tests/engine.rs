@@ -1119,3 +1119,39 @@ async fn a_scan_can_be_asked_whether_it_has_settled() {
     assert_eq!(errors, vec![DiscoveryError::UnusableRoot(PathBuf::from("/nope/nope"))]);
     engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_scans_each_settle_with_their_own_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = clones(&tmp.path().join("a"), 2);
+    let b = clones(&tmp.path().join("b"), 3);
+    let locked = a.repos.join("locked");
+    std::fs::create_dir_all(locked.join("inner")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let engine = Engine::start(config());
+    let h = engine.handle();
+    let mut events = h.subscribe();
+    let id_a = h.start_scan(vec![a.repos.clone()], false).await.unwrap();
+    let id_b = h.start_scan(vec![b.repos.clone()], false).await.unwrap();
+
+    let mut errors: HashMap<ScanId, Vec<DiscoveryError>> = HashMap::new();
+    while errors.len() < 2 {
+        if let Event::ScanDone { scan, errors: e } = events.recv().await.unwrap() {
+            assert!(errors.insert(scan, e).is_none(), "{scan} settled twice");
+        }
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        matches!(&errors[&id_a][..], [DiscoveryError::Unreadable { path, .. }] if *path == locked),
+        "scan a: {:?}",
+        errors[&id_a]
+    );
+    assert!(errors[&id_b].is_empty(), "scan b took scan a's errors: {:?}", errors[&id_b]);
+    assert_eq!(h.scan_status(id_a).await.unwrap(), ScanStatus::Settled(errors[&id_a].clone()));
+    assert_eq!(h.scan_status(id_b).await.unwrap(), ScanStatus::Settled(Vec::new()));
+    assert_eq!(h.snapshot().await.unwrap().len(), 5);
+    engine.shutdown().await;
+}
